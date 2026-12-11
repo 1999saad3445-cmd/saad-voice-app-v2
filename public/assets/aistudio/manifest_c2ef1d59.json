@@ -1,0 +1,17 @@
+{
+  "name": "Saad",
+  "short_name": "Saad",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#eaf0f4",
+  "theme_color": "#1f4bb0",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

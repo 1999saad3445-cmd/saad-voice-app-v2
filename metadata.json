@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix Remix Remix Untitled",
+  "description": "kurdish ai",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
