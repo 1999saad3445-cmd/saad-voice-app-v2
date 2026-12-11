@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AudioLines,
+  Briefcase,
   Camera,
   Check,
+  CheckCircle2,
+  CheckSquare,
   Copy,
   Download,
   ExternalLink,
@@ -10,11 +15,15 @@ import {
   ImagePlus,
   Link2,
   Loader2,
+  Mail,
+  MapPin,
   MessageSquare,
   MessageSquareShare,
   Mic,
   Moon,
   Paperclip,
+  Pause,
+  Play,
   Plus,
   Printer,
   Radio,
@@ -23,11 +32,14 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  StickyNote,
   Sun,
   Trash2,
+  Video,
   Volume2,
   VolumeX,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   decodePcm24kToBuffer,
@@ -42,16 +54,33 @@ import {
   sendChatMessage,
   sendChatWebhookMessage,
 } from './lib/googleChat';
+import {
+  createGoogleMeetSpace,
+  createGoogleTask,
+  deleteGoogleTask,
+  GoogleWorkspaceApiError,
+  listGoogleTaskLists,
+  sendGmailMessage,
+  toggleGoogleTaskStatus,
+  trashGmailMessage,
+} from './lib/googleWorkspace';
 import { useGoogleAuth } from './hooks/useGoogleAuth';
+import { useVoiceToText } from './hooks/useVoiceToText';
+import { useTextToSpeech } from './hooks/useTextToSpeech';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { LivePulsePanel } from './components/LivePulsePanel';
-import { GoogleChatPanel } from './components/GoogleChatPanel';
+import {
+  type ExternalMapSearchTrigger,
+  GoogleMapsPanel,
+} from './components/GoogleMapsPanel';
+import { GoogleWorkspacePanel } from './components/GoogleWorkspacePanel';
 import { ChatConfirmModal } from './components/ChatConfirmModal';
 import { MarkdownText } from './components/MarkdownText';
 import { GeneratedVisualCard } from './components/GeneratedVisualCard';
 import type {
+  AgentActionProposal,
   ChatThread,
   GeneratedImage,
   GeneratedVisual,
@@ -59,12 +88,14 @@ import type {
   GoogleChatMessage,
   GoogleChatSpace,
   GoogleChatWebhook,
+  GoogleMeetSpace,
   GroundingSource,
   IntelAttachment,
   IntelDepth,
   IntelMessage,
   LanguageFocus,
   LocalChatSpace,
+  LocalQuickNote,
   SavedPrefs,
   VoiceOption,
   WorkspaceTab,
@@ -122,6 +153,35 @@ const STORAGE_THEME_KEY = 'saad_theme_v1';
 const STORAGE_PREFS_KEY = 'saad_prefs_v3';
 const STORAGE_WEBHOOKS_KEY = 'saad_gchat_webhooks_v1';
 const STORAGE_LOCAL_CHAT_SPACES_KEY = 'saad_local_chat_spaces_v1';
+const STORAGE_QUICK_NOTES_KEY = 'saad_workspace_quick_notes_v1';
+const STORAGE_MEET_HISTORY_KEY = 'saad_workspace_meet_rooms_v1';
+
+const SAAD_AGENT_SHORTCUTS: Array<{
+  id: string;
+  label: string;
+  prompt: string;
+}> = [
+  {
+    id: 'gmail',
+    label: 'ئیمەیڵەکانی Gmail',
+    prompt: 'دوایین ئیمەیڵە گرنگەکانم لە Gmail بهێنە و بە کوردی بۆم پوخت بکە.',
+  },
+  {
+    id: 'tasks',
+    label: 'ئەرکەکانی Tasks',
+    prompt: 'ئەرکە تەواونەکراوەکانم لە Google Tasks نیشان بدە و پلانێکی خێرام بۆ دابنێ.',
+  },
+  {
+    id: 'meet',
+    label: 'ژووری Google Meet',
+    prompt: 'ژوورێکی نوێی Google Meet بە ناومەوە ئامادە بکە بۆ کۆبوونەوەی خێرا.',
+  },
+  {
+    id: 'maps',
+    label: 'نەخشە لە هەولێر',
+    prompt: 'نەخشەی گۆگڵ بکەرەوە و نەخۆشخانە و شوێنە گرنگەکانی هەولێر بدۆزەرەوە.',
+  },
+];
 
 const DEFAULT_WATCHLIST = ['Kurdistan Tech', 'AI 2026', 'Bitcoin'];
 
@@ -285,6 +345,59 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [printingMessageId, setPrintingMessageId] = useState<string | null>(null);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [externalMapTrigger, setExternalMapTrigger] =
+    useState<ExternalMapSearchTrigger | null>(null);
+  const handledAutoActionIdsRef = useRef<Set<string>>(new Set());
+
+  // Bilingual Dictation (STT) & Read-Aloud (TTS) State
+  const [autoSendDictation, setAutoSendDictation] = useState(false);
+  const [lastTtsMessageId, setLastTtsMessageId] = useState<string | null>(null);
+  const autoSendDictationRef = useRef(false);
+  const sendIntelQueryRef = useRef<
+    ((overrideText?: string, options?: { useSearchOverride?: boolean }) => Promise<void>) | null
+  >(null);
+
+  useEffect(() => {
+    autoSendDictationRef.current = autoSendDictation;
+  }, [autoSendDictation]);
+
+  const stt = useVoiceToText({
+    language: prefs.language,
+    onTranscribed: (transcript) => {
+      if (autoSendDictationRef.current) {
+        void sendIntelQueryRef.current?.(transcript);
+        return;
+      }
+      setInputText((prev) => {
+        const trimmedPrev = prev.trimEnd();
+        return trimmedPrev ? `${trimmedPrev} ${transcript}` : transcript;
+      });
+      requestAnimationFrame(() => composerRef.current?.focus());
+    },
+  });
+
+  const tts = useTextToSpeech();
+
+  const handleSpeakText = useCallback(
+    (targetId: string, text: string) => {
+      setLastTtsMessageId(targetId);
+      void tts.toggleSpeakMessage(targetId, text, prefs.voice, prefs.language);
+    },
+    [prefs.language, prefs.voice, tts]
+  );
+
+  const formatDictationTime = (totalSec: number) => {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   // Google Auth & Google Chat State
   const {
@@ -1119,6 +1232,10 @@ export default function App() {
   }, [connectSession]);
 
   const handleToggleMic = async () => {
+    tts.stopSpeech();
+    if (stt.status === 'recording') {
+      stt.cancelRecording();
+    }
     if (
       wsRef.current ||
       micStreamRef.current ||
@@ -1651,9 +1768,25 @@ export default function App() {
         return;
       }
 
+      const readQuickNotesSnapshot = (): LocalQuickNote[] => {
+        try {
+          const raw = localStorage.getItem(STORAGE_QUICK_NOTES_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) as LocalQuickNote[];
+            if (Array.isArray(parsed)) return parsed.slice(0, 30);
+          }
+        } catch {
+          // ignore storage error
+        }
+        return [];
+      };
+
       const response = await fetch('/api/intel/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
         signal: controller.signal,
         body: JSON.stringify({
           query,
@@ -1670,6 +1803,20 @@ export default function App() {
           })),
           chatContext: chatContextSummary,
           useSearch: effectiveUseSearch,
+          userProfile: {
+            name: user?.displayName || 'سعد (Saad)',
+            email: user?.email || '1999saad3445@gmail.com',
+          },
+          workspaceSnapshot: {
+            connected: Boolean(accessToken),
+            spaces: chatSpaces.map((s) => ({
+              name: s.name,
+              displayName: s.displayName || s.name,
+            })),
+            webhooks: webhooks.map((w) => ({ id: w.id, name: w.name })),
+            localSpaces: localChatSpaces.map((l) => ({ id: l.id, name: l.name })),
+            quickNotes: readQuickNotesSnapshot(),
+          },
         }),
       });
 
@@ -1717,11 +1864,16 @@ export default function App() {
             text?: string;
             message?: string;
             detail?: string;
-            status?: number;
+            status?: number | AgentActionProposal['status'];
             isRateLimit?: boolean;
             isUnavailable?: boolean;
             sources?: GroundingSource[];
             searchQueries?: string[];
+            kind?: AgentActionProposal['kind'];
+            summary?: string;
+            requiresApproval?: boolean;
+            requiresWorkspaceAuth?: boolean;
+            payload?: Record<string, string>;
           };
 
           if (eventType === 'visual' && payload.svg) {
@@ -1737,6 +1889,37 @@ export default function App() {
                 m.id === botMsgId
                   ? { ...m, visuals: [...(m.visuals || []), newVisual] }
                   : m
+              )
+            );
+          } else if (eventType === 'agent_action' && payload.kind) {
+            const incomingAction: AgentActionProposal = {
+              id: payload.id || `act-${Date.now()}`,
+              kind: payload.kind,
+              title: payload.title || 'کرداری یاریدەدەر',
+              summary: payload.summary || '',
+              requiresApproval: Boolean(payload.requiresApproval),
+              requiresWorkspaceAuth: Boolean(payload.requiresWorkspaceAuth),
+              payload: payload.payload || {},
+              status: 'pending',
+            };
+            updateThreadMessages(targetThreadId, (prev) =>
+              prev.map((m) => {
+                if (m.id !== botMsgId) return m;
+                const existing = m.agentActions || [];
+                if (existing.some((a) => a.id === incomingAction.id)) return m;
+                return { ...m, agentActions: [...existing, incomingAction] };
+              })
+            );
+            if (
+              incomingAction.kind === 'note_save' ||
+              incomingAction.kind === 'image_generate'
+            ) {
+              void handleAutoLocalAction(targetThreadId, botMsgId, incomingAction);
+            }
+          } else if (eventType === 'auth_required') {
+            updateThreadMessages(targetThreadId, (prev) =>
+              prev.map((m) =>
+                m.id === botMsgId ? { ...m, authPromptRequired: true } : m
               )
             );
           } else if (eventType === 'delta' && payload.text) {
@@ -1819,9 +2002,386 @@ export default function App() {
     abortControllerRef.current?.abort();
   };
 
+  // ---------------------------------------------------------------------------
+  // Gemini Direct Agent Execution & Approval Card Helpers
+  // ---------------------------------------------------------------------------
+  const updateAgentActionState = useCallback(
+    (
+      targetThreadId: string,
+      msgId: string,
+      actionId: string,
+      patch: Partial<AgentActionProposal>
+    ) => {
+      updateThreadMessages(targetThreadId, (prev) =>
+        prev.map((m) => {
+          if (m.id !== msgId || !m.agentActions) return m;
+          return {
+            ...m,
+            agentActions: m.agentActions.map((act) =>
+              act.id === actionId ? { ...act, ...patch } : act
+            ),
+          };
+        })
+      );
+    },
+    [updateThreadMessages]
+  );
+
+  const saveQuickNoteToStorage = (title: string, content: string) => {
+    const newNote: LocalQuickNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: title.trim() || 'تێبینیی سەعد',
+      content: content.trim(),
+      updatedAt: Date.now(),
+    };
+    try {
+      const raw = localStorage.getItem(STORAGE_QUICK_NOTES_KEY);
+      const existing = raw ? (JSON.parse(raw) as LocalQuickNote[]) : [];
+      const next = [newNote, ...(Array.isArray(existing) ? existing : [])];
+      localStorage.setItem(STORAGE_QUICK_NOTES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+    return newNote;
+  };
+
+  const appendMeetHistoryToStorage = (space: GoogleMeetSpace) => {
+    try {
+      const raw = localStorage.getItem(STORAGE_MEET_HISTORY_KEY);
+      const existing = raw ? (JSON.parse(raw) as GoogleMeetSpace[]) : [];
+      const next = [space, ...(Array.isArray(existing) ? existing : [])].slice(0, 20);
+      localStorage.setItem(STORAGE_MEET_HISTORY_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const generateAgentImageIntoMessage = async (
+    targetThreadId: string,
+    msgId: string,
+    actionId: string,
+    prompt: string
+  ) => {
+    updateAgentActionState(targetThreadId, msgId, actionId, {
+      status: 'running',
+      errorText: undefined,
+    });
+    try {
+      const res = await fetch('/api/generate-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        imageUrl?: string;
+        mimeType?: string;
+        images?: Array<{ url: string; mimeType?: string }>;
+        error?: string;
+      };
+      if (
+        !res.ok ||
+        (!payload.imageUrl && (!payload.images || payload.images.length === 0))
+      ) {
+        throw new Error(payload.error || 'دروستکردنی وێنە سەرکەوتوو نەبوو.');
+      }
+      const imgs: GeneratedImage[] =
+        payload.images && payload.images.length > 0
+          ? payload.images.map((item, idx) => ({
+              id: `gimg-${Date.now()}-${idx}`,
+              url: item.url,
+              mimeType: item.mimeType || 'image/png',
+              prompt,
+            }))
+          : [
+              {
+                id: `gimg-${Date.now()}`,
+                url: payload.imageUrl || '',
+                mimeType: payload.mimeType || 'image/png',
+                prompt,
+              },
+            ];
+
+      updateThreadMessages(targetThreadId, (prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                generatedImages: [...(m.generatedImages || []), ...imgs],
+              }
+            : m
+        )
+      );
+      updateAgentActionState(targetThreadId, msgId, actionId, {
+        status: 'done',
+        resultText: 'وێنەکە دروست کرا و لە وەڵامەکەدا دانرا.',
+      });
+    } catch (err: unknown) {
+      updateAgentActionState(targetThreadId, msgId, actionId, {
+        status: 'error',
+        errorText:
+          err instanceof Error ? err.message : 'هەڵە لە دروستکردنی وێنەدا.',
+      });
+    }
+  };
+
+  const handleAutoLocalAction = async (
+    targetThreadId: string,
+    msgId: string,
+    action: AgentActionProposal
+  ) => {
+    if (handledAutoActionIdsRef.current.has(action.id)) return;
+    handledAutoActionIdsRef.current.add(action.id);
+
+    if (action.kind === 'note_save') {
+      saveQuickNoteToStorage(
+        action.payload.title || 'تێبینیی سەعد',
+        action.payload.content || action.summary
+      );
+      updateAgentActionState(targetThreadId, msgId, action.id, {
+        status: 'done',
+        resultText: 'لە تێبینییە خێراکانی سەعد پاشەکەوت کرا.',
+      });
+      return;
+    }
+
+    if (action.kind === 'image_generate') {
+      await generateAgentImageIntoMessage(
+        targetThreadId,
+        msgId,
+        action.id,
+        action.payload.prompt || action.summary
+      );
+    }
+  };
+
+  const handleExecuteAgentAction = async (
+    targetThreadId: string,
+    msgId: string,
+    action: AgentActionProposal
+  ) => {
+    if (action.kind === 'maps_open') {
+      const q = (action.payload.query || action.summary).trim();
+      setExternalMapTrigger({ id: `${action.id}-${Date.now()}`, query: q });
+      setActiveTab('maps');
+      updateAgentActionState(targetThreadId, msgId, action.id, {
+        status: 'done',
+        resultText: `نەخشەی گۆگڵ کرایەوە بۆ: ${q}`,
+      });
+      return;
+    }
+
+    if (action.kind === 'note_save') {
+      saveQuickNoteToStorage(
+        action.payload.title || 'تێبینیی سەعد',
+        action.payload.content || action.summary
+      );
+      updateAgentActionState(targetThreadId, msgId, action.id, {
+        status: 'done',
+        resultText: 'لە تێبینییە خێراکان پاشەکەوت کرا.',
+      });
+      return;
+    }
+
+    if (action.kind === 'image_generate') {
+      await generateAgentImageIntoMessage(
+        targetThreadId,
+        msgId,
+        action.id,
+        action.payload.prompt || action.summary
+      );
+      return;
+    }
+
+    if (action.requiresWorkspaceAuth !== false && !accessToken) {
+      updateThreadMessages(targetThreadId, (prev) =>
+        prev.map((m) =>
+          m.id === msgId ? { ...m, authPromptRequired: true } : m
+        )
+      );
+      updateAgentActionState(targetThreadId, msgId, action.id, {
+        status: 'error',
+        errorText:
+          'تکایە سەرەتا هەژماری Google (سعد) ببەستەرەوە بۆ جێبەجێکردنی ئەم کردارە.',
+      });
+      return;
+    }
+
+    updateAgentActionState(targetThreadId, msgId, action.id, {
+      status: 'running',
+      errorText: undefined,
+    });
+
+    try {
+      if (action.kind === 'gmail_send') {
+        await sendGmailMessage(
+          accessToken!,
+          action.payload.to || '',
+          action.payload.subject || 'پەیام لە سعد',
+          action.payload.body || ''
+        );
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: `ئیمەیڵەکە بە ناوی سعد بۆ ${action.payload.to} نێردرا.`,
+        });
+        return;
+      }
+
+      if (action.kind === 'gmail_trash') {
+        await trashGmailMessage(accessToken!, action.payload.messageId || '');
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: 'ئیمەیڵەکە گواسترایەوە بۆ سەتڵی خاشاک.',
+        });
+        return;
+      }
+
+      if (action.kind === 'meet_create') {
+        const space = await createGoogleMeetSpace(accessToken!);
+        appendMeetHistoryToStorage(space);
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: space.meetingCode
+            ? `ژووری کۆبوونەوەی Google Meet دروست کرا (کۆد: ${space.meetingCode})`
+            : 'ژووری Google Meet دروست کرا.',
+          resultUrl: space.meetingUri,
+        });
+        return;
+      }
+
+      if (action.kind === 'task_create') {
+        let listId = action.payload.taskListId || '';
+        if (!listId) {
+          const lists = await listGoogleTaskLists(accessToken!);
+          listId = lists[0]?.id || '@default';
+        }
+        await createGoogleTask(
+          accessToken!,
+          listId,
+          action.payload.title || action.summary,
+          action.payload.notes
+        );
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: `ئەرکی «${action.payload.title || action.summary}» بۆ Google Tasks زیاد کرا.`,
+        });
+        return;
+      }
+
+      if (action.kind === 'task_toggle') {
+        let listId = action.payload.taskListId || '';
+        if (!listId) {
+          const lists = await listGoogleTaskLists(accessToken!);
+          listId = lists[0]?.id || '@default';
+        }
+        const nextStatus =
+          action.payload.nextStatus === 'needsAction'
+            ? 'needsAction'
+            : 'completed';
+        await toggleGoogleTaskStatus(
+          accessToken!,
+          listId,
+          action.payload.taskId || '',
+          nextStatus
+        );
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText:
+            nextStatus === 'completed'
+              ? `ئەرکی «${action.payload.taskTitle || ''}» تەواو کرا.`
+              : `ئەرکی «${action.payload.taskTitle || ''}» کرایەوە.`,
+        });
+        return;
+      }
+
+      if (action.kind === 'task_delete') {
+        let listId = action.payload.taskListId || '';
+        if (!listId) {
+          const lists = await listGoogleTaskLists(accessToken!);
+          listId = lists[0]?.id || '@default';
+        }
+        await deleteGoogleTask(
+          accessToken!,
+          listId,
+          action.payload.taskId || ''
+        );
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: `ئەرکی «${action.payload.taskTitle || ''}» لە Google Tasks سڕایەوە.`,
+        });
+        return;
+      }
+
+      if (action.kind === 'chat_send') {
+        const fallbackTarget =
+          action.payload.targetId ||
+          (hasChatToken && selectedSpace
+            ? selectedSpace
+            : webhooks[0]
+              ? `webhook:${webhooks[0].id}`
+              : `local:${selectedLocalSpaceId || localChatSpaces[0]?.id || 'local-main'}`);
+        await handleConfirmedSendToChat(
+          fallbackTarget,
+          action.payload.text || action.summary
+        );
+        updateAgentActionState(targetThreadId, msgId, action.id, {
+          status: 'done',
+          resultText: 'پەیامەکە بە سەرکەوتوویی نێردرا.',
+        });
+      }
+    } catch (err: unknown) {
+      if (
+        (err instanceof GoogleWorkspaceApiError && err.status === 401) ||
+        (err instanceof GoogleChatApiError && err.isUnauthorized)
+      ) {
+        invalidateToken();
+        updateThreadMessages(targetThreadId, (prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, authPromptRequired: true } : m
+          )
+        );
+      }
+      updateAgentActionState(targetThreadId, msgId, action.id, {
+        status: 'error',
+        errorText:
+          err instanceof Error
+            ? err.message
+            : 'جێبەجێکردنی کردارەکە سەرکەوتوو نەبوو.',
+      });
+    }
+  };
+
+  const handleCancelAgentAction = (
+    targetThreadId: string,
+    msgId: string,
+    actionId: string
+  ) => {
+    updateAgentActionState(targetThreadId, msgId, actionId, {
+      status: 'cancelled',
+      errorText: undefined,
+    });
+  };
+
+  sendIntelQueryRef.current = sendIntelQuery;
+
+  const handleToggleDictation = () => {
+    if (stt.status === 'recording') {
+      stt.stopAndTranscribe();
+      return;
+    }
+    if (stt.status === 'transcribing') return;
+    if (tts.status !== 'idle') {
+      tts.stopSpeech();
+    }
+    if (connectionState === 'live' || connectionState === 'connecting') {
+      stopLive();
+    }
+    void stt.startRecording();
+  };
+
   const handleNewChat = () => {
     abortControllerRef.current?.abort();
     stopLive();
+    tts.stopSpeech();
     setActiveTab('intel');
 
     const emptyExisting = threads.find((t) => t.messages.length === 0);
@@ -1839,6 +2399,7 @@ export default function App() {
       abortControllerRef.current?.abort();
     }
     stopLive();
+    tts.stopSpeech();
     setActiveThreadId(id);
     setActiveTab('intel');
     setDrawerOpen(false);
@@ -1943,15 +2504,19 @@ export default function App() {
   const tabMeta: Record<WorkspaceTab, { title: string; subtitle: string }> = {
     intel: {
       title: activeThread?.title || 'گفتوگۆی نوێ',
-      subtitle: 'گەڕانی خێرا · دەنگی ڕاستەوخۆ · گفتوگۆی بێ سنوور',
+      subtitle: 'دەستڕاگەیشتنی ڕاستەخۆی سعد · Gmail · Tasks · Meet · نەخشە',
     },
     radar: {
       title: 'ڕاداری هەواڵ و سۆشیاڵ میدیا',
       subtitle: 'گۆڕانکارییە خێراکان و ترێندەکانی ئێستای ٢٠٢٦',
     },
+    maps: {
+      title: 'نەخشەی گۆگڵ و گەڕان',
+      subtitle: 'دۆزینەوەی شوێن، ڕێگا، ئاراستە و شیکردنەوە بە AI',
+    },
     chat: {
-      title: 'پەیوەندی Google Chat',
-      subtitle: 'سپەیسەکان، پوختەی زیرەک و ناردن بە ڕەزامەندی',
+      title: 'Google Workspace',
+      subtitle: 'Gmail · Google Meet · Tasks · Forms · Chat',
     },
   };
 
@@ -2013,6 +2578,24 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            setActiveTab('maps');
+            setDrawerOpen(false);
+          }}
+          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+            activeTab === 'maps'
+              ? 'bg-slate-100 dark:bg-slate-800/90 text-slate-950 dark:text-white font-semibold'
+              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <span className="flex items-center gap-2.5 truncate">
+            <MapPin className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            <span>نەخشە (Maps)</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
             setActiveTab('chat');
             setDrawerOpen(false);
           }}
@@ -2023,8 +2606,8 @@ export default function App() {
           }`}
         >
           <span className="flex items-center gap-2.5 truncate">
-            <MessageSquare className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
-            <span>Google Chat</span>
+            <Briefcase className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            <span>Google Workspace</span>
           </span>
           <span
             className={`text-xs font-mono tabular-nums ${
@@ -2033,12 +2616,12 @@ export default function App() {
                 : 'text-amber-600 dark:text-amber-400'
             }`}
           >
-            {hasChatToken && chatSpaces.length > 0
-              ? chatSpaces.length
+            {hasChatToken
+              ? 'چالاکە'
               : webhooks.length > 0
                 ? webhooks.length
                 : isSignedIn
-                  ? localChatSpaces.length
+                  ? 'بەستراوە'
                   : 'بەستنەوە'}
           </span>
         </button>
@@ -2261,11 +2844,32 @@ export default function App() {
       )}
 
       <div
-        className={`h-screen h-dvh bg-white dark:bg-[#090d16] text-[#0f172a] dark:text-[#f1f5f9] flex overflow-hidden ${
+        className={`h-screen h-dvh bg-white dark:bg-[#090d16] text-[#0f172a] dark:text-[#f1f5f9] flex flex-col overflow-hidden ${
           printingMessage ? 'no-print' : ''
         }`}
       >
-        <OfflineIndicator />
+        {mapsQuotaExceeded && (
+          <div
+            dir="ltr"
+            className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm shrink-0"
+          >
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
+
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          <OfflineIndicator />
 
       {/* Desktop Workspace Sidebar (288px) */}
       <aside className="hidden lg:flex lg:flex-col w-72 shrink-0 bg-[#f8fafc] dark:bg-[#0f172a] border-l border-slate-200/80 dark:border-slate-800">
@@ -2342,11 +2946,11 @@ export default function App() {
                 onClick={() => setActiveTab('chat')}
                 className="px-3.5 py-2 min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <MessageSquare className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <Briefcase className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                 <span className="hidden sm:inline">
                   {hasChatToken && activeSpaceObj?.displayName
                     ? activeSpaceObj.displayName
-                    : 'Google Chat'}
+                    : 'Workspace'}
                 </span>
               </button>
             )}
@@ -2363,42 +2967,54 @@ export default function App() {
         </header>
 
         {/* Mobile Tab Switcher */}
-        <div className="lg:hidden shrink-0 px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 bg-[#f8fafc] dark:bg-[#0f172a] grid grid-cols-3 gap-1.5">
+        <div className="lg:hidden shrink-0 px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 bg-[#f8fafc] dark:bg-[#0f172a] grid grid-cols-4 gap-1.5">
           <button
             type="button"
             onClick={() => setActiveTab('intel')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+            className={`py-2 px-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
               activeTab === 'intel'
                 ? 'bg-blue-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800'
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>گفتوگۆی AI</span>
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">چاتی AI</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('radar')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+            className={`py-2 px-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
               activeTab === 'radar'
                 ? 'bg-blue-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800'
             }`}
           >
-            <Radio className="w-3.5 h-3.5" />
-            <span>ڕاداری هەواڵ</span>
+            <Radio className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">هەواڵ</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('maps')}
+            className={`py-2 px-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
+              activeTab === 'maps'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800'
+            }`}
+          >
+            <MapPin className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">نەخشە</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('chat')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+            className={`py-2 px-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
               activeTab === 'chat'
                 ? 'bg-blue-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Google Chat</span>
+            <Briefcase className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Workspace</span>
           </button>
         </div>
 
@@ -2415,9 +3031,19 @@ export default function App() {
             }}
             onShareToChat={(text) => handleOpenChatShareModal(text)}
           />
+        ) : activeTab === 'maps' ? (
+          <GoogleMapsPanel
+            language={prefs.language}
+            externalSearchTrigger={externalMapTrigger}
+            onAskAiAboutPlace={(prompt) => {
+              setActiveTab('intel');
+              void sendIntelQuery(prompt);
+            }}
+          />
         ) : activeTab === 'chat' ? (
-          <GoogleChatPanel
+          <GoogleWorkspacePanel
             user={user}
+            accessToken={accessToken}
             isSignedIn={isSignedIn}
             hasChatToken={hasChatToken}
             isSigningIn={isSigningIn}
@@ -2441,6 +3067,7 @@ export default function App() {
             onConnectGoogleChat={connectGoogleChat}
             onDisconnectGoogle={disconnectGoogle}
             onClearAuthError={clearAuthError}
+            onInvalidateToken={invalidateToken}
             onDismissChatTurnedOffNotice={() => setChatTurnedOffNotice(false)}
             onRefreshSpaces={() => loadSpaces()}
             onSelectSpace={handleSelectSpace}
@@ -2473,17 +3100,47 @@ export default function App() {
                     <div className="space-y-3 text-center max-w-xl mx-auto">
                       <div className="inline-flex items-center gap-2 text-xs font-semibold text-blue-600 dark:text-blue-400">
                         <Sparkles className="w-4 h-4" />
-                        <span>سەعد · یاریدەدەری خێرا و بێ سنوور</span>
+                        <span>
+                          جیمینی بە ناوی {user?.displayName || 'سعد'} · دەستڕاگەیشتنی ڕاستەخۆ
+                        </span>
                       </div>
                       <h2
                         className="font-display text-2xl sm:text-4xl font-bold text-slate-950 dark:text-white tracking-tight"
                         style={{ textWrap: 'balance' }}
                       >
-                        چۆن دەتوانم ئەمڕۆ یارمەتیت بدەم؟
+                        چۆن دەتوانم ئەمڕۆ یارمەتیت بدەم، سعد؟
                       </h2>
                       <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
-                        هەر چەند پرسیار و بابەتت دەوێت بێ سنوور بنووسە — بە گەڕانی ڕاستەوخۆی هەواڵ، شیکردنەوەی لینک یان گفتوگۆی دەنگی.
+                        ڕاستەوخۆ بە ناوی تۆ Gmail، Tasks، Meet، Forms، نەخشەی گۆگڵ، تێبینی و وێنە بەڕێوەدەبەم — لەگەڵ گەڕانی خێرا و گفتوگۆی دەنگی بێ سنوور.
                       </p>
+
+                      <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                        {SAAD_AGENT_SHORTCUTS.map((sc) => (
+                          <button
+                            key={sc.id}
+                            type="button"
+                            onClick={() => void sendIntelQuery(sc.prompt)}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/35 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-xs font-semibold text-blue-800 dark:text-blue-300 transition-colors"
+                          >
+                            {sc.label}
+                          </button>
+                        ))}
+                        {!hasChatToken && (
+                          <button
+                            type="button"
+                            onClick={() => void connectGoogleChat()}
+                            disabled={isConnectingChat}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/35 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-semibold text-emerald-800 dark:text-emerald-300 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                          >
+                            {isConnectingChat ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Briefcase className="w-3.5 h-3.5" />
+                            )}
+                            <span>بەستنەوەی هەژماری سعد (Google)</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -2682,10 +3339,218 @@ export default function App() {
                                       ? 'وێنەکە دروست دەکرێت…'
                                       : msg.mode === 'file'
                                         ? 'فایلەکە شیکار دەکرێت…'
-                                        : 'دەگەڕێت و وەڵام ئامادە دەکات…'}
+                                        : 'جیمینی کارەکە دەکات و وەڵام ئامادە دەکات…'}
                                   </span>
                                 </div>
                               ) : null}
+
+                              {/* Google Workspace OAuth Connection Prompt */}
+                              {msg.authPromptRequired && !hasChatToken && (
+                                <div className="mt-4 rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/35 p-4 flex flex-wrap items-center justify-between gap-3 no-print">
+                                  <div className="space-y-0.5 text-sm">
+                                    <div className="font-bold text-slate-900 dark:text-white">
+                                      بەستنەوەی هەژماری Google (سعد)
+                                    </div>
+                                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                                      بۆ ئەوەی جیمینی ڕاستەوخۆ Gmail، Tasks، Meet، Forms و Chat بەڕێوەببات، هەژمارەکەت ببەستەرەوە.
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => void connectGoogleChat()}
+                                    disabled={isConnectingChat}
+                                    className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-50"
+                                  >
+                                    {isConnectingChat ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : (
+                                      <Briefcase className="w-4 h-4" />
+                                    )}
+                                    <span>پەیوەندی بە Google</span>
+                                  </button>
+                                </div>
+                              )}
+
+                              {/* Interactive Agent Action & 1-Click Approval Cards */}
+                              {msg.agentActions && msg.agentActions.length > 0 && (
+                                <div className="mt-4 space-y-2.5 no-print">
+                                  {msg.agentActions.map((act) => {
+                                    const currentThreadId =
+                                      activeThread?.id || activeThreadId;
+                                    const ActionIcon =
+                                      act.kind === 'gmail_send' ||
+                                      act.kind === 'gmail_trash'
+                                        ? Mail
+                                        : act.kind === 'meet_create'
+                                          ? Video
+                                          : act.kind === 'task_create' ||
+                                              act.kind === 'task_toggle' ||
+                                              act.kind === 'task_delete'
+                                            ? CheckSquare
+                                            : act.kind === 'chat_send'
+                                              ? MessageSquare
+                                              : act.kind === 'note_save'
+                                                ? StickyNote
+                                                : act.kind === 'maps_open'
+                                                  ? MapPin
+                                                  : ImagePlus;
+
+                                    return (
+                                      <div
+                                        key={act.id}
+                                        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#f8fafc] dark:bg-[#0f172a] p-4 space-y-3 text-sm shadow-xs"
+                                      >
+                                        <div className="flex items-start justify-between gap-3">
+                                          <div className="flex items-start gap-2.5 min-w-0">
+                                            <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                                              <ActionIcon className="w-4 h-4" />
+                                            </div>
+                                            <div className="min-w-0 space-y-0.5">
+                                              <div className="font-bold text-slate-900 dark:text-white text-sm">
+                                                {act.title}
+                                              </div>
+                                              {act.summary && (
+                                                <div
+                                                  className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed break-words"
+                                                  dir="auto"
+                                                >
+                                                  {act.summary}
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+
+                                        {act.kind === 'gmail_send' &&
+                                          act.payload.body && (
+                                            <div
+                                              dir="auto"
+                                              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 text-xs text-slate-700 dark:text-slate-200 whitespace-pre-wrap max-h-40 overflow-y-auto leading-relaxed"
+                                            >
+                                              {act.payload.body}
+                                            </div>
+                                          )}
+
+                                        {act.status === 'pending' && (
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void handleExecuteAgentAction(
+                                                  currentThreadId,
+                                                  msg.id,
+                                                  act
+                                                )
+                                              }
+                                              className="min-h-[38px] px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                                            >
+                                              {act.kind === 'maps_open' ? (
+                                                <>
+                                                  <MapPin className="w-3.5 h-3.5" />
+                                                  <span>پیشاندان لە نەخشەی گۆگڵ</span>
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <Check className="w-3.5 h-3.5" />
+                                                  <span>پەسەندکردن و جێبەجێکردن</span>
+                                                </>
+                                              )}
+                                            </button>
+
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCancelAgentAction(
+                                                  currentThreadId,
+                                                  msg.id,
+                                                  act.id
+                                                )
+                                              }
+                                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                            >
+                                              هەڵوەشاندنەوە
+                                            </button>
+                                          </div>
+                                        )}
+
+                                        {act.status === 'running' && (
+                                          <div className="inline-flex items-center gap-2 text-xs font-semibold text-blue-700 dark:text-blue-400">
+                                            <Loader2 className="w-4 h-4 animate-spin" />
+                                            <span>جێبەجێ دەکرێت…</span>
+                                          </div>
+                                        )}
+
+                                        {act.status === 'done' && (
+                                          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-300">
+                                            <span className="inline-flex items-center gap-1.5 font-semibold">
+                                              <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                              <span>
+                                                {act.resultText || 'سەرکەوتوو بوو.'}
+                                              </span>
+                                            </span>
+                                            {act.resultUrl && (
+                                              <a
+                                                href={act.resultUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold inline-flex items-center gap-1"
+                                              >
+                                                <ExternalLink className="w-3.5 h-3.5" />
+                                                <span>کردنەوەی لینک</span>
+                                              </a>
+                                            )}
+                                          </div>
+                                        )}
+
+                                        {act.status === 'error' && (
+                                          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-900/60 px-3 py-2.5 space-y-2 text-xs text-amber-900 dark:text-amber-200">
+                                            <div className="flex items-start gap-1.5 font-medium">
+                                              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                                              <span>
+                                                {act.errorText || 'جێبەجێکردن سەرکەوتوو نەبوو.'}
+                                              </span>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  void handleExecuteAgentAction(
+                                                    currentThreadId,
+                                                    msg.id,
+                                                    act
+                                                  )
+                                                }
+                                                className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 font-semibold text-slate-800 dark:text-slate-100"
+                                              >
+                                                دووبارە جێبەجێکردن
+                                              </button>
+                                              {act.requiresWorkspaceAuth &&
+                                                !accessToken && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      void connectGoogleChat()
+                                                    }
+                                                    className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-semibold"
+                                                  >
+                                                    بەستنەوەی Google
+                                                  </button>
+                                                )}
+                                            </div>
+                                          </div>
+                                        )}
+
+                                        {act.status === 'cancelled' && (
+                                          <div className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                                            <XCircle className="w-3.5 h-3.5" />
+                                            <span>ئەم کردارە هەڵوەشێنرایەوە.</span>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
 
                               {/* Verified Grounding Sources */}
                               {msg.sources && msg.sources.length > 0 && (
@@ -2736,6 +3601,74 @@ export default function App() {
                                   </div>
 
                                   <div className="flex flex-wrap items-center gap-3">
+                                    {/* Bilingual Text-to-Speech (TTS) Read-Aloud Controls */}
+                                    {(() => {
+                                      const isTtsActive = tts.activeMessageId === msg.id;
+                                      const ttsState = isTtsActive ? tts.status : 'idle';
+                                      return (
+                                        <div className="inline-flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSpeakText(msg.id, msg.text)}
+                                            aria-label={
+                                              ttsState === 'playing'
+                                                ? 'وەستاندنی کاتی خوێندنەوە'
+                                                : ttsState === 'paused'
+                                                  ? 'بەردەوامبوونی خوێندنەوە'
+                                                  : ttsState === 'loading'
+                                                    ? 'ئامادەکردنی دەنگ'
+                                                    : 'خوێندنەوەی دەنگ'
+                                            }
+                                            className={`inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                                              isTtsActive && ttsState !== 'idle'
+                                                ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                                                : 'hover:text-blue-700 dark:hover:text-blue-400'
+                                            }`}
+                                          >
+                                            {ttsState === 'loading' ? (
+                                              <>
+                                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                <span>ئامادە دەکرێت…</span>
+                                              </>
+                                            ) : ttsState === 'playing' ? (
+                                              <>
+                                                <Pause className="w-3.5 h-3.5" />
+                                                <span>وچان</span>
+                                              </>
+                                            ) : ttsState === 'paused' ? (
+                                              <>
+                                                <Play className="w-3.5 h-3.5" />
+                                                <span>بەردەوامبوون</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Volume2 className="w-3.5 h-3.5" />
+                                                <span>گوێگرتن</span>
+                                              </>
+                                            )}
+                                          </button>
+                                          {isTtsActive && ttsState !== 'idle' && (
+                                            <>
+                                              {tts.chunkProgress.total > 1 && (
+                                                <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                                                  {tts.chunkProgress.current}/{tts.chunkProgress.total}
+                                                </span>
+                                              )}
+                                              <button
+                                                type="button"
+                                                onClick={tts.stopSpeech}
+                                                aria-label="وەستاندنی تەواوی خوێندنەوە"
+                                                className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 transition-colors whitespace-nowrap shrink-0"
+                                              >
+                                                <Square className="w-3 h-3 fill-current" />
+                                                <span>وەستان</span>
+                                              </button>
+                                            </>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
+
                                     <button
                                       type="button"
                                       onClick={() => handleRegenerateLast(msgIdx)}
@@ -2792,6 +3725,22 @@ export default function App() {
                                       )}
                                     </button>
                                   </div>
+                                </div>
+                              )}
+                              {tts.error && lastTtsMessageId === msg.id && (
+                                <div
+                                  role="alert"
+                                  className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-1.5 text-xs text-red-700 dark:text-red-300"
+                                >
+                                  <span>{tts.error}</span>
+                                  <button
+                                    type="button"
+                                    onClick={tts.clearError}
+                                    aria-label="داخستنی هەڵە"
+                                    className="p-0.5 hover:opacity-75"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
                                 </div>
                               )}
                             </div>
@@ -2927,6 +3876,129 @@ export default function App() {
                     </div>
                   )}
 
+                  {/* Voice-to-Text (STT) Live Recording / Transcribing / Error Bar */}
+                  {(stt.status !== 'idle' ||
+                    stt.error ||
+                    (tts.error && lastTtsMessageId === 'composer-preview')) && (
+                    <div className="space-y-2 pb-1">
+                      {stt.status === 'recording' && (
+                        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 px-3 py-2 text-xs sm:text-sm">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              aria-hidden="true"
+                              className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0"
+                            />
+                            <span className="font-semibold text-red-700 dark:text-red-300">
+                              تۆمارکردنی دەنگ (سۆرانی / ئینگلیزی)…
+                            </span>
+                            <span className="font-mono tabular-nums text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              {formatDictationTime(stt.elapsedSec)}
+                            </span>
+                            <div
+                              aria-hidden="true"
+                              dir="ltr"
+                              className="h-1.5 w-16 sm:w-24 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden shrink-0"
+                            >
+                              <div
+                                className="h-full w-full origin-left rounded-full bg-red-600 dark:bg-red-400 transition-transform duration-75 will-change-transform"
+                                style={{
+                                  transform: `scaleX(${Math.max(0.08, stt.audioLevel)})`,
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 ms-auto">
+                            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={autoSendDictation}
+                                onChange={(e) => setAutoSendDictation(e.target.checked)}
+                                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                              />
+                              <span>ناردنی خۆکار</span>
+                            </label>
+
+                            <button
+                              type="button"
+                              onClick={stt.stopAndTranscribe}
+                              className="min-h-[36px] px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <Square className="w-3 h-3 fill-current" />
+                              <span>وەستان و گۆڕین</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={stt.cancelRecording}
+                              className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+                            >
+                              هەڵوەشاندنەوە
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {stt.status === 'transcribing' && (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 px-3 py-2 text-xs sm:text-sm text-blue-800 dark:text-blue-200">
+                          <div className="flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            <span className="font-medium">
+                              دەنگەکە دەگۆڕدرێت بۆ نووسین…
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={stt.cancelRecording}
+                            className="min-h-[32px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-medium hover:opacity-90 whitespace-nowrap shrink-0"
+                          >
+                            هەڵوەشاندنەوە
+                          </button>
+                        </div>
+                      )}
+
+                      {stt.error && (
+                        <div
+                          role="alert"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs sm:text-sm text-red-700 dark:text-red-300"
+                        >
+                          <div className="flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <span>{stt.error}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={stt.clearError}
+                            aria-label="داخستنی هەڵە"
+                            className="p-1 hover:opacity-75 shrink-0"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+
+                      {tts.error && lastTtsMessageId === 'composer-preview' && (
+                        <div
+                          role="alert"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs sm:text-sm text-red-700 dark:text-red-300"
+                        >
+                          <div className="flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <span>{tts.error}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={tts.clearError}
+                            aria-label="داخستنی هەڵە"
+                            className="p-1 hover:opacity-75 shrink-0"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Textarea + Voice + Create Image + Submit/Stop */}
                   <form
                     onSubmit={(e) => {
@@ -3046,6 +4118,83 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
+                        onClick={handleToggleDictation}
+                        disabled={stt.status === 'transcribing'}
+                        className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                          stt.status === 'recording'
+                            ? 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 font-semibold'
+                            : stt.status === 'transcribing'
+                              ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400'
+                              : 'hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        {stt.status === 'transcribing' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : stt.status === 'recording' ? (
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <AudioLines className="w-4 h-4" />
+                        )}
+                        <span>
+                          {stt.status === 'recording'
+                            ? 'وەستان و گۆڕین'
+                            : stt.status === 'transcribing'
+                              ? 'دەگۆڕدرێت…'
+                              : 'نووسین بە دەنگ'}
+                        </span>
+                      </button>
+
+                      {inputText.trim().length > 0 && (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleSpeakText('composer-preview', inputText)}
+                            className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              tts.activeMessageId === 'composer-preview' &&
+                              tts.status !== 'idle'
+                                ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400 font-semibold'
+                                : 'hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            {tts.activeMessageId === 'composer-preview' &&
+                            tts.status === 'loading' ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : tts.activeMessageId === 'composer-preview' &&
+                              tts.status === 'playing' ? (
+                              <Pause className="w-4 h-4" />
+                            ) : tts.activeMessageId === 'composer-preview' &&
+                              tts.status === 'paused' ? (
+                              <Play className="w-4 h-4" />
+                            ) : (
+                              <Volume2 className="w-4 h-4" />
+                            )}
+                            <span>
+                              {tts.activeMessageId === 'composer-preview' &&
+                              tts.status === 'playing'
+                                ? 'وچان'
+                                : tts.activeMessageId === 'composer-preview' &&
+                                    tts.status === 'paused'
+                                  ? 'بەردەوامبوون'
+                                  : 'خوێندنەوە'}
+                            </span>
+                          </button>
+                          {tts.activeMessageId === 'composer-preview' &&
+                            tts.status !== 'idle' && (
+                              <button
+                                type="button"
+                                onClick={tts.stopSpeech}
+                                aria-label="وەستاندنی خوێندنەوە"
+                                className="min-h-[38px] px-2 py-1 rounded-xl text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 inline-flex items-center gap-1 font-medium transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <Square className="w-3 h-3 fill-current" />
+                                <span>وەستان</span>
+                              </button>
+                            )}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
                         onClick={() => fileInputRef.current?.click()}
                         className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors ${
                           pendingAttachments.length > 0
@@ -3147,6 +4296,7 @@ export default function App() {
         onConfirmSend={handleConfirmedSendToChat}
         onClose={() => setConfirmModalOpen(false)}
       />
+        </div>
       </div>
     </>
   );

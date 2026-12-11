@@ -2,7 +2,7 @@ export type LanguageFocus = 'auto' | 'ckb' | 'ar' | 'en';
 export type VoiceOption = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 export type ResponseMode = 'fast' | 'thoughtful';
 export type IntelDepth = 'fast' | 'balanced' | 'deep';
-export type WorkspaceTab = 'intel' | 'radar' | 'chat';
+export type WorkspaceTab = 'intel' | 'radar' | 'maps' | 'chat';
 
 export interface GroundingSource {
   title: string;
@@ -36,6 +36,32 @@ export interface GeneratedImage {
   prompt?: string;
 }
 
+export type AgentActionKind =
+  | 'gmail_send'
+  | 'gmail_trash'
+  | 'meet_create'
+  | 'task_create'
+  | 'task_toggle'
+  | 'task_delete'
+  | 'chat_send'
+  | 'note_save'
+  | 'maps_open'
+  | 'image_generate';
+
+export interface AgentActionProposal {
+  id: string;
+  kind: AgentActionKind;
+  title: string;
+  summary: string;
+  requiresApproval: boolean;
+  requiresWorkspaceAuth?: boolean;
+  payload: Record<string, string>;
+  status: 'pending' | 'running' | 'done' | 'cancelled' | 'error';
+  resultText?: string;
+  resultUrl?: string;
+  errorText?: string;
+}
+
 export interface IntelMessage {
   id: string;
   role: 'user' | 'bot' | 'err';
@@ -47,6 +73,8 @@ export interface IntelMessage {
   attachments?: IntelAttachment[];
   visuals?: GeneratedVisual[];
   generatedImages?: GeneratedImage[];
+  agentActions?: AgentActionProposal[];
+  authPromptRequired?: boolean;
   mode?: 'search' | 'voice' | 'image' | 'file';
   isStreaming?: boolean;
   isRateLimit?: boolean;
@@ -142,6 +170,79 @@ export interface LocalChatSpace {
   name: string;
   createdAt: number;
   messages: GoogleChatMessage[];
+}
+
+export interface GmailMessageItem {
+  id: string;
+  threadId: string;
+  subject: string;
+  from: string;
+  to: string;
+  date: string;
+  snippet: string;
+  bodyText: string;
+  isUnread: boolean;
+  labelIds: string[];
+}
+
+export interface GoogleMeetSpace {
+  name: string;
+  meetingUri?: string;
+  meetingCode?: string;
+  config?: {
+    accessType?: string;
+  };
+}
+
+export interface GoogleTaskList {
+  id: string;
+  title: string;
+  updated?: string;
+}
+
+export interface GoogleTaskItem {
+  id: string;
+  title: string;
+  notes?: string;
+  status: 'needsAction' | 'completed';
+  due?: string;
+  updated?: string;
+}
+
+export interface DriveFormFile {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+}
+
+export interface GoogleFormQuestionItem {
+  itemId?: string;
+  title?: string;
+  description?: string;
+  kind?: string;
+}
+
+export interface GoogleFormDetails {
+  formId: string;
+  title: string;
+  description?: string;
+  responderUri?: string;
+  items: GoogleFormQuestionItem[];
+}
+
+export interface GoogleFormResponseSummary {
+  responseId: string;
+  lastSubmittedTime?: string;
+  respondentEmail?: string;
+  answersPreview: Array<{ questionTitle: string; value: string }>;
+}
+
+export interface LocalQuickNote {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: number;
 }
 
 export interface SavedPrefs {

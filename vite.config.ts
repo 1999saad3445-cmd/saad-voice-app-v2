@@ -94,6 +94,29 @@ export default defineConfig(() => {
           type: 'classic',
         },
       }),
+      {
+        name: 'fix-pwa-dev-hmr',
+        apply: 'serve',
+        transform(code: string, id: string) {
+          if (!id.includes('pwa-entry-point-loaded')) return;
+          if (process.env.DISABLE_HMR === 'true') {
+            return {
+              code: code.replace(
+                /function registerDevSW\(\)[\s\S]*?export default registerDevSW;/,
+                'function registerDevSW() {}\nexport default registerDevSW;',
+              ),
+              map: null,
+            };
+          }
+          return {
+            code: code.replace(
+              "import.meta.hot.send('vite-plugin-pwa:dev-ready');",
+              "import.meta.hot?.on('vite:ws:connect', () => { import.meta.hot?.send('vite-plugin-pwa:dev-ready'); });",
+            ),
+            map: null,
+          };
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

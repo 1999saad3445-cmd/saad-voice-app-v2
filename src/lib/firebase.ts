@@ -16,6 +16,35 @@ export const GOOGLE_CHAT_SCOPES = [
   'https://www.googleapis.com/auth/chat.memberships.readonly',
 ] as const;
 
+export const GOOGLE_WORKSPACE_SCOPES = [
+  ...GOOGLE_CHAT_SCOPES,
+  'https://mail.google.com/',
+  'https://www.googleapis.com/auth/gmail.addons.current.action.compose',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.action',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.metadata',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.readonly',
+  'https://www.googleapis.com/auth/gmail.compose',
+  'https://www.googleapis.com/auth/gmail.insert',
+  'https://www.googleapis.com/auth/gmail.labels',
+  'https://www.googleapis.com/auth/gmail.metadata',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/gmail.settings.basic',
+  'https://www.googleapis.com/auth/gmail.settings.sharing',
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/forms.body',
+  'https://www.googleapis.com/auth/forms.body.readonly',
+  'https://www.googleapis.com/auth/forms.responses.readonly',
+  'https://www.googleapis.com/auth/meetings.space.created',
+  'https://www.googleapis.com/auth/meetings.space.readonly',
+  'https://www.googleapis.com/auth/meetings.space.settings',
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/tasks.readonly',
+] as const;
+
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const GOOGLE_CHAT_CONSOLE_URL = `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${FIREBASE_PROJECT_ID}`;
 export const GOOGLE_OAUTH_CONSENT_URL = `https://console.cloud.google.com/apis/credentials/consent?project=${FIREBASE_PROJECT_ID}`;
@@ -47,14 +76,14 @@ export async function signInWithGoogleAccount(): Promise<GoogleAuthResult> {
 }
 
 /**
- * Step-up OAuth Sign-In for Google Workspace Chat API.
- * Requests Google Chat scopes explicitly when the user connects Workspace Chat.
+ * Step-up OAuth Sign-In for Google Workspace APIs (Chat, Gmail, Forms, Meet, Tasks).
+ * Requests configured Workspace scopes explicitly when the user connects Google Workspace.
  */
-export async function signInWithGoogleChat(
+export async function signInWithGoogleWorkspace(
   loginHint?: string | null
 ): Promise<GoogleAuthResult> {
   const provider = new GoogleAuthProvider();
-  for (const scope of GOOGLE_CHAT_SCOPES) {
+  for (const scope of GOOGLE_WORKSPACE_SCOPES) {
     provider.addScope(scope);
   }
   const params: Record<string, string> = {
@@ -72,6 +101,12 @@ export async function signInWithGoogleChat(
     user: result.user,
     accessToken: credential?.accessToken ?? null,
   };
+}
+
+export async function signInWithGoogleChat(
+  loginHint?: string | null
+): Promise<GoogleAuthResult> {
+  return signInWithGoogleWorkspace(loginHint);
 }
 
 export async function signOutGoogle(): Promise<void> {

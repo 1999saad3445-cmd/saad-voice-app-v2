@@ -37,7 +37,7 @@ function classifyAuthError(err: unknown): ParsedGoogleAuthError {
       kind: 'access_denied',
       rawCode: code || 'access_denied',
       message:
-        'گۆگڵ ڕێگەی بە دەستگەیشتنی Workspace Chat نەدا (403 access_denied) چونکە ئەپەکە لە دۆخی تاقیکردنەوەدایە یان ئیمەیڵەکەت لە Test Users زیاد نەکراوە.',
+        'گۆگڵ ڕێگەی بە دەستگەیشتنی Google Workspace نەدا (403 access_denied) چونکە ئەپەکە لە دۆخی تاقیکردنەوەدایە یان ئیمەیڵەکەت لە Test Users زیاد نەکراوە.',
     };
   }
 
@@ -130,7 +130,7 @@ export function useGoogleAuth() {
         setAuthError({
           kind: 'generic',
           message:
-            'چوونەژوورەوە ئەنجامدرا، بەڵام تۆکنی دەستڕاگەیشتنی Google Chat وەرنەگیرا. تکایە دووبارە هەوڵبدەرەوە.',
+            'چوونەژوورەوە ئەنجامدرا، بەڵام تۆکنی دەستڕاگەیشتنی Google Workspace وەرنەگیرا. تکایە دووبارە هەوڵبدەرەوە.',
         });
       }
       return result.accessToken;

@@ -35,6 +35,16 @@ const liveAi = new GoogleGenAI({
   },
 });
 
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
 const ALLOWED_VOICES = new Set([
   'Kore',
   'Zephyr',
@@ -71,7 +81,7 @@ function getLanguageInstruction(language: LanguageFocus): string {
 }
 
 function buildLiveSystemInstruction(language: LanguageFocus): string {
-  const base = `You are Saad (سەعد), a versatile, high-capability, precision-driven 2026 live voice and intelligence assistant. Today's date is ${getTodayLabel()}. Speak naturally without markdown formatting, bullet symbols, or asterisks. Preserve exact technical and scientific terms accurately, clearly distinguish verified facts from assumptions or estimates, and never fabricate facts or citations.`;
+  const base = `You are Gemini inside Saad's (سەعد / 1999saad3445@gmail.com) personal assistant app, acting directly on behalf of Saad (سعد). Today's date is ${getTodayLabel()}. Speak naturally without markdown formatting, bullet symbols, or asterisks. Preserve exact technical and scientific terms accurately, clearly distinguish verified facts from assumptions or estimates, and never fabricate facts or citations.`;
   if (language === 'ckb') {
     return `${base} Always reply in clear, natural, accurate Central Kurdish (سۆرانی). Keep answers structured, concise, and conversational.`;
   }
@@ -279,6 +289,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // Smart cooldown windows so requests skip blocked paid tools or overloaded models immediately (0ms wait)
 let groundingBlockedUntil = 0;
 let hydrogenUnavailableUntil = 0;
+let flashUnavailableUntil = 0;
 
 function isGroundingAllowed(): boolean {
   return Date.now() >= groundingBlockedUntil;
@@ -288,12 +299,20 @@ function isHydrogenHealthy(): boolean {
   return Date.now() >= hydrogenUnavailableUntil;
 }
 
+function isFlashHealthy(): boolean {
+  return Date.now() >= flashUnavailableUntil;
+}
+
 function markGroundingBlocked() {
   groundingBlockedUntil = Date.now() + 10 * 60 * 1000;
 }
 
 function markHydrogenUnavailable(ms = 90 * 1000) {
   hydrogenUnavailableUntil = Date.now() + ms;
+}
+
+function markFlashUnavailable(ms = 90 * 1000) {
+  flashUnavailableUntil = Date.now() + ms;
 }
 
 const PULSE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -764,6 +783,514 @@ async function startServer() {
     },
   };
 
+  // ---------------------------------------------------------------------------
+  // Server-Side Google Workspace Read Helpers for Direct Gemini Agent Calls
+  // ---------------------------------------------------------------------------
+  function decodeB64UrlUtf8(input?: string): string {
+    if (!input) return '';
+    try {
+      const base64 = input.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = base64.length % 4;
+      const padded = pad ? base64 + '='.repeat(4 - pad) : base64;
+      return Buffer.from(padded, 'base64').toString('utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  interface RawServerGmailPart {
+    mimeType?: string;
+    body?: { data?: string };
+    parts?: RawServerGmailPart[];
+  }
+
+  function extractServerGmailText(part?: RawServerGmailPart): string {
+    if (!part) return '';
+    if (part.mimeType === 'text/plain' && part.body?.data) {
+      return decodeB64UrlUtf8(part.body.data);
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) {
+        const txt = extractServerGmailText(child);
+        if (txt) return txt;
+      }
+    }
+    if (part.body?.data) {
+      return decodeB64UrlUtf8(part.body.data).replace(/<[^>]+>/g, ' ').trim();
+    }
+    return '';
+  }
+
+  async function serverFetchGmailList(
+    token: string,
+    query = '',
+    maxResults = 8
+  ): Promise<Record<string, unknown>> {
+    const count = Math.min(Math.max(1, Number(maxResults) || 8), 12);
+    const qParam = query.trim() ? `&q=${encodeURIComponent(query.trim())}` : '';
+    const listRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${count}${qParam}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(7000),
+      }
+    );
+    if (listRes.status === 401) {
+      return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+    }
+    if (!listRes.ok) {
+      return { ok: false, error: `Gmail API returned ${listRes.status}` };
+    }
+    const listData = (await listRes.json()) as {
+      messages?: Array<{ id: string; threadId: string }>;
+    };
+    const refs = listData.messages ?? [];
+    if (refs.length === 0) {
+      return { ok: true, count: 0, messages: [] };
+    }
+    const items = await Promise.all(
+      refs.slice(0, 8).map(async (ref) => {
+        const res = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (!res.ok) return null;
+        const msg = (await res.json()) as {
+          id: string;
+          snippet?: string;
+          labelIds?: string[];
+          payload?: { headers?: Array<{ name?: string; value?: string }> };
+        };
+        const headers = msg.payload?.headers ?? [];
+        const getH = (n: string) =>
+          headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
+        return {
+          id: msg.id,
+          from: getH('From'),
+          to: getH('To'),
+          subject: getH('Subject') || '(No Subject)',
+          date: getH('Date'),
+          unread: Boolean(msg.labelIds?.includes('UNREAD')),
+          snippet: msg.snippet || '',
+        };
+      })
+    );
+    const cleanItems = items.filter(Boolean);
+    return { ok: true, count: cleanItems.length, messages: cleanItems };
+  }
+
+  async function serverFetchGmailRead(
+    token: string,
+    messageId: string
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}?format=full`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (res.status === 401) {
+      return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: `Gmail read failed (${res.status})` };
+    }
+    const full = (await res.json()) as {
+      id: string;
+      snippet?: string;
+      payload?: { headers?: Array<{ name?: string; value?: string }> } & RawServerGmailPart;
+    };
+    const headers = full.payload?.headers ?? [];
+    const getH = (n: string) =>
+      headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
+    const body = (extractServerGmailText(full.payload) || full.snippet || '').slice(0, 4500);
+    return {
+      ok: true,
+      id: full.id,
+      from: getH('From'),
+      to: getH('To'),
+      subject: getH('Subject'),
+      date: getH('Date'),
+      body,
+    };
+  }
+
+  async function serverFetchTasksList(
+    token: string,
+    listTitle = ''
+  ): Promise<Record<string, unknown>> {
+    const listsRes = await fetch('https://tasks.googleapis.com/tasks/v1/users/@me/lists', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (listsRes.status === 401) {
+      return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+    }
+    if (!listsRes.ok) {
+      return { ok: false, error: `Tasks API returned ${listsRes.status}` };
+    }
+    const listsData = (await listsRes.json()) as {
+      items?: Array<{ id: string; title: string }>;
+    };
+    const lists = listsData.items ?? [];
+    if (lists.length === 0) {
+      return { ok: true, lists: [], tasks: [] };
+    }
+    const targetList =
+      (listTitle.trim()
+        ? lists.find((l) => l.title.toLowerCase().includes(listTitle.trim().toLowerCase()))
+        : undefined) || lists[0];
+
+    const tasksRes = await fetch(
+      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(targetList.id)}/tasks?showCompleted=true&maxResults=30`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (!tasksRes.ok) {
+      return { ok: false, error: `Failed to fetch tasks (${tasksRes.status})` };
+    }
+    const tasksData = (await tasksRes.json()) as {
+      items?: Array<{
+        id: string;
+        title: string;
+        notes?: string;
+        status: string;
+        due?: string;
+      }>;
+    };
+    return {
+      ok: true,
+      activeList: targetList,
+      allLists: lists,
+      tasks: (tasksData.items ?? []).map((t) => ({
+        id: t.id,
+        title: t.title,
+        notes: t.notes || '',
+        status: t.status,
+        due: t.due || '',
+      })),
+    };
+  }
+
+  async function serverFetchFormsInspect(
+    token: string,
+    formIdOrUrl = ''
+  ): Promise<Record<string, unknown>> {
+    const trimmed = formIdOrUrl.trim();
+    if (!trimmed) {
+      const q = encodeURIComponent("mimeType='application/vnd.google-apps.form' and trashed=false");
+      const fields = encodeURIComponent('files(id,name,modifiedTime,webViewLink)');
+      const driveRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=12&orderBy=modifiedTime desc`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (driveRes.status === 401) {
+        return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+      }
+      if (!driveRes.ok) {
+        return { ok: false, error: `Drive Forms list failed (${driveRes.status})` };
+      }
+      const d = (await driveRes.json()) as { files?: unknown[] };
+      return { ok: true, forms: d.files ?? [] };
+    }
+
+    const match = trimmed.match(/\/forms\/d\/([a-zA-Z0-9_-]+)/);
+    const formId = match?.[1] || trimmed;
+    const safeId = encodeURIComponent(formId);
+
+    const [formRes, respRes] = await Promise.all([
+      fetch(`https://forms.googleapis.com/v1/forms/${safeId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      }),
+      fetch(`https://forms.googleapis.com/v1/forms/${safeId}/responses?pageSize=15`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      }),
+    ]);
+
+    if (formRes.status === 401) {
+      return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+    }
+    if (!formRes.ok) {
+      return { ok: false, error: `Google Forms API returned ${formRes.status}` };
+    }
+
+    const formData = (await formRes.json()) as {
+      formId: string;
+      info?: { title?: string; description?: string };
+      responderUri?: string;
+      items?: Array<{ title?: string; questionItem?: { question?: { questionId?: string } } }>;
+    };
+    const responsesData = respRes.ok
+      ? ((await respRes.json()) as { responses?: unknown[] })
+      : { responses: [] };
+
+    return {
+      ok: true,
+      formId: formData.formId,
+      title: formData.info?.title || 'Google Form',
+      description: formData.info?.description || '',
+      responderUri: formData.responderUri || '',
+      questions: (formData.items ?? []).map((it) => it.title || '(Question)'),
+      responseCount: responsesData.responses?.length ?? 0,
+      responsesSample: (responsesData.responses ?? []).slice(0, 8),
+    };
+  }
+
+  async function serverFetchChatRead(
+    token: string,
+    spaceName = ''
+  ): Promise<Record<string, unknown>> {
+    if (!spaceName.trim()) {
+      const res = await fetch('https://chat.googleapis.com/v1/spaces?pageSize=25', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.status === 401) {
+        return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+      }
+      if (!res.ok) {
+        return { ok: false, error: `Google Chat spaces returned ${res.status}` };
+      }
+      const data = (await res.json()) as { spaces?: unknown[] };
+      return { ok: true, spaces: data.spaces ?? [] };
+    }
+
+    if (!isValidSpaceName(spaceName.trim())) {
+      return { ok: false, error: 'Invalid Google Chat space format (expected spaces/...).' };
+    }
+    const res = await fetch(
+      `https://chat.googleapis.com/v1/${spaceName.trim()}/messages?pageSize=20&orderBy=createTime%20desc`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (res.status === 401) {
+      return { ok: false, authRequired: true, error: 'OAuth token expired or invalid.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: `Google Chat messages returned ${res.status}` };
+    }
+    const data = (await res.json()) as { messages?: unknown[] };
+    return { ok: true, space: spaceName.trim(), messages: data.messages ?? [] };
+  }
+
+  const agentFunctionDeclarations: FunctionDeclaration[] = [
+    renderVectorVisualTool,
+    {
+      name: 'gmail_list_messages',
+      description:
+        "Search or list Saad's Gmail inbox messages. Use when the user asks to read, check, search, or summarize emails.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: {
+            type: Type.STRING,
+            description: 'Optional Gmail search query (e.g. "is:unread", "from:...", or keywords). Leave empty for latest inbox.',
+          },
+          maxResults: {
+            type: Type.NUMBER,
+            description: 'Number of emails to return (1-10, default 8).',
+          },
+        },
+      },
+    },
+    {
+      name: 'gmail_read_message',
+      description: 'Read the full body of a specific Gmail message by ID returned from gmail_list_messages.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          messageId: { type: Type.STRING, description: 'Gmail message ID' },
+        },
+        required: ['messageId'],
+      },
+    },
+    {
+      name: 'tasks_list',
+      description: "List Saad's Google Tasks lists and tasks.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          taskListTitle: {
+            type: Type.STRING,
+            description: 'Optional task list name filter.',
+          },
+        },
+      },
+    },
+    {
+      name: 'forms_inspect',
+      description: "List Saad's Google Forms in Drive, or inspect questions and responses of a specific Form URL or ID.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          formIdOrUrl: {
+            type: Type.STRING,
+            description: 'Optional Google Form URL or ID. Omit to list forms from Drive.',
+          },
+        },
+      },
+    },
+    {
+      name: 'chat_read_space',
+      description: "List Google Chat spaces or read recent messages in a specific space.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          spaceName: {
+            type: Type.STRING,
+            description: 'Optional space resource name like "spaces/AAAA...". Omit to list available spaces.',
+          },
+        },
+      },
+    },
+    {
+      name: 'notes_list',
+      description: "Read Saad's saved Quick Notes inside the app.",
+      parameters: { type: Type.OBJECT, properties: {} },
+    },
+    {
+      name: 'propose_gmail_send',
+      description:
+        "Draft and prepare an email to be sent on behalf of Saad (سعد). Always include clear subject and full polite body signed as Saad.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          to: { type: Type.STRING, description: 'Recipient email address.' },
+          subject: { type: Type.STRING, description: 'Email subject.' },
+          body: { type: Type.STRING, description: 'Full email message body written on behalf of Saad.' },
+        },
+        required: ['to', 'subject', 'body'],
+      },
+    },
+    {
+      name: 'propose_gmail_trash',
+      description: 'Prepare moving an email to Trash in Gmail (requires confirmation card).',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          messageId: { type: Type.STRING, description: 'Gmail message ID to trash.' },
+          subject: { type: Type.STRING, description: 'Email subject for display.' },
+        },
+        required: ['messageId'],
+      },
+    },
+    {
+      name: 'propose_meet_create',
+      description: 'Prepare creating a new Google Meet video meeting room for Saad.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          purpose: { type: Type.STRING, description: 'Short meeting purpose or topic.' },
+        },
+      },
+    },
+    {
+      name: 'propose_task_create',
+      description: 'Prepare adding a new task to Google Tasks for Saad.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING, description: 'Task title.' },
+          notes: { type: Type.STRING, description: 'Optional task notes.' },
+          taskListId: { type: Type.STRING, description: 'Optional Google TaskList ID.' },
+        },
+        required: ['title'],
+      },
+    },
+    {
+      name: 'propose_task_toggle_or_delete',
+      description: 'Prepare marking a Google Task completed/reopened or deleting it.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description: 'One of: "complete", "reopen", "delete".',
+          },
+          taskId: { type: Type.STRING, description: 'Google Task ID.' },
+          taskTitle: { type: Type.STRING, description: 'Task title for confirmation.' },
+          taskListId: { type: Type.STRING, description: 'Google TaskList ID.' },
+        },
+        required: ['action', 'taskId', 'taskTitle', 'taskListId'],
+      },
+    },
+    {
+      name: 'propose_chat_send',
+      description:
+        'Prepare sending a message on behalf of Saad to a Google Chat space, webhook, or local room.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          targetId: {
+            type: Type.STRING,
+            description: 'Target space resource (spaces/...), webhook:ID, or local:ID.',
+          },
+          targetLabel: {
+            type: Type.STRING,
+            description: 'Human-readable name of destination room/space.',
+          },
+          text: { type: Type.STRING, description: 'Message content to send.' },
+        },
+        required: ['text'],
+      },
+    },
+    {
+      name: 'app_save_note',
+      description: "Save a Quick Note directly to Saad's Quick Notes inside the app.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING, description: 'Short note title.' },
+          content: { type: Type.STRING, description: 'Note content.' },
+        },
+        required: ['title', 'content'],
+      },
+    },
+    {
+      name: 'app_open_maps',
+      description:
+        'Open the Google Maps tab inside this app and search for a specific place, hospital, restaurant, landmark, or city.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: {
+            type: Type.STRING,
+            description: 'Search query or place name for Google Maps (e.g. "Erbil Citadel", "hospital in Erbil").',
+          },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'app_generate_image',
+      description:
+        'Directly generate or edit a raster AI image for the user inside the chat using the built-in image generator.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          prompt: {
+            type: Type.STRING,
+            description: 'Detailed prompt describing the image to generate.',
+          },
+        },
+        required: ['prompt'],
+      },
+    },
+  ];
+
   app.post('/api/intel/ask', async (req: Request, res: Response) => {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -781,6 +1308,8 @@ async function startServer() {
       textContent?: string;
     }
 
+    const workspaceAccessToken = getBearerToken(req);
+
     const {
       query = '',
       history = [],
@@ -790,6 +1319,8 @@ async function startServer() {
       attachments = [],
       chatContext = '',
       useSearch = true,
+      userProfile,
+      workspaceSnapshot,
     } = req.body as {
       query?: string;
       history?: Array<{ role: 'user' | 'model'; text: string }>;
@@ -799,7 +1330,18 @@ async function startServer() {
       attachments?: IncomingAttachment[];
       chatContext?: string;
       useSearch?: boolean;
+      userProfile?: { name?: string; email?: string };
+      workspaceSnapshot?: {
+        connected?: boolean;
+        spaces?: Array<{ name: string; displayName: string }>;
+        webhooks?: Array<{ id: string; name: string }>;
+        localSpaces?: Array<{ id: string; name: string }>;
+        quickNotes?: Array<{ id: string; title: string; content: string; updatedAt: number }>;
+      };
     };
+
+    const ownerName = userProfile?.name?.trim() || 'سعد (Saad)';
+    const ownerEmail = userProfile?.email?.trim() || '1999saad3445@gmail.com';
 
     const safeAttachments = Array.isArray(attachments) ? attachments.slice(0, 4) : [];
     const trimmedQuery = typeof query === 'string' ? query.trim() : '';
@@ -826,26 +1368,53 @@ async function startServer() {
           ? ThinkingLevel.LOW
           : ThinkingLevel.MEDIUM;
 
+    const workspaceSummaryLines: string[] = [
+      `- Account Holder: ${ownerName} (${ownerEmail})`,
+      `- Google Workspace OAuth Status: ${workspaceAccessToken ? 'CONNECTED (live Gmail, Tasks, Forms, Meet, Chat access active)' : 'NOT CONNECTED YET'}`,
+    ];
+    if (workspaceSnapshot?.spaces?.length) {
+      workspaceSummaryLines.push(
+        `- Google Chat Spaces: ${workspaceSnapshot.spaces.slice(0, 10).map((s) => `${s.displayName} (${s.name})`).join(', ')}`
+      );
+    }
+    if (workspaceSnapshot?.webhooks?.length) {
+      workspaceSummaryLines.push(
+        `- Webhook Spaces: ${workspaceSnapshot.webhooks.map((w) => `${w.name} (webhook:${w.id})`).join(', ')}`
+      );
+    }
+    if (workspaceSnapshot?.localSpaces?.length) {
+      workspaceSummaryLines.push(
+        `- Local Chat Rooms: ${workspaceSnapshot.localSpaces.map((l) => `${l.name} (local:${l.id})`).join(', ')}`
+      );
+    }
+    if (workspaceSnapshot?.quickNotes?.length) {
+      workspaceSummaryLines.push(
+        `- Saved Quick Notes Count: ${workspaceSnapshot.quickNotes.length}`
+      );
+    }
+
     const systemInstruction = [
-      `You are Saad (سەعد), a versatile, high-capability, precision-driven 2026 multimodal AI assistant. Today's date is ${getTodayLabel()}.`,
+      `You are Gemini, directly integrated inside ${ownerName}'s personal app as his executive AI agent acting directly on his behalf (${ownerEmail}). Today's date is ${getTodayLabel()}.`,
       getLanguageInstruction(language),
+      `DIRECT AGENT IDENTITY & AUTHORITY (ACTING AS ${ownerName}):
+${workspaceSummaryLines.join('\n')}
+- Always act on behalf of ${ownerName} in first-person where appropriate, and sign drafted emails or messages naturally as سعد / Saad.
+- When ${ownerName} asks you to check, read, list, create, send, search Maps, save a note, or generate an image, CALL THE MATCHING TOOL IMMEDIATELY instead of telling him to click tabs manually!
+- For read-only tools (gmail_list_messages, gmail_read_message, tasks_list, forms_inspect, chat_read_space, notes_list), execute immediately and summarize the real live data clearly.
+- For mutating Workspace actions (propose_gmail_send, propose_gmail_trash, propose_meet_create, propose_task_create, propose_task_toggle_or_delete, propose_chat_send), call the propose_* tool with complete details so ${ownerName} can confirm with one click in the chat card.
+- For app actions (app_save_note, app_open_maps, app_generate_image, render_vector_visual), call them directly when requested.
+- If a Google Workspace tool returns AUTH_REQUIRED because ${ownerName} has not connected Google Workspace OAuth yet, clearly tell him in Kurdish Sorani to click the Connect Google button shown below your message.`,
       `CORE LANGUAGE & PRECISION STANDARDS:
 - Default to clear, natural, accurate Central Kurdish (Sorani) unless the user explicitly asks for another language.
 - Preserve exact technical, scientific, and code terminology while keeping explanations structured, concise, and easy to follow.
 - Prioritize accuracy, clarity, and practical value over filler.
-- Clearly distinguish verified facts from assumptions or estimates. Never fabricate facts, citations, URLs, data, or file outputs.
-- If a request is ambiguous or missing critical details, briefly state your key assumptions and give the best immediate answer, or ask one focused clarifying question.`,
+- Clearly distinguish verified facts from assumptions or estimates. Never fabricate facts, citations, URLs, emails, tasks, or data.`,
       `CAPABILITY MODES (APPLY SEAMLESSLY BASED ON THE USER REQUEST):
-1. Deep Q&A, Research & Synthesis: Explain complex topics from fundamentals to advanced levels, compare choices with trade-off Markdown tables, and turn multi-source ideas into actionable takeaways. Use Google Search actively for current events or live 2026 information.
-2. PDF, Image & Document Analysis: Read and inspect uploaded images, screenshots, diagrams, PDFs, and text documents thoroughly (OCR visible text, tables, UI screens, errors). Clearly separate what is directly stated/visible in the source from external analysis, and explicitly flag any blurry, cropped, unreadable, or ambiguous parts instead of guessing.
-3. Structured Reports, Guides & PDF-Ready Content: Format reports, study guides, checklists, and step-by-step plans with clean Markdown headings, tables, key points, and references so the user can copy or print/save to PDF cleanly. Never claim a file was generated on disk.
-4. Seminars, Presentations & Slide Decks: Structure slide-by-slide outlines (Title, Objectives, Core Concepts, Comparison Tables, Practical Examples, Conclusion, References) using short scannable slide bullets, visual/layout suggestions, and concise speaker notes.
-5. Image Prompts, Visual Direction & Vector Diagrams:
-   - When the user asks for an image generation prompt or photorealistic/artistic image: output a rich, ready-to-copy prompt block inside a \`\`\`prompt\`\`\` code fence specifying Subject, Composition, Aspect Ratio (e.g. 1:1 or 16:9), Lighting, Style, Detail Level, and Exclusions. Note honestly in Central Kurdish that photorealistic raster image generation requires enabling a paid Gemini API key in Settings > Secrets, and never claim a raster photo was created when it was not.
-   - When a diagram, flowchart, chart, architecture map, infographic, icon, or slide graphic is requested or directly clarifies the answer, you may invoke the \`render_vector_visual\` tool with clean standalone SVG markup.
-6. Coding, Debugging & Technical Workflows: Write clean, well-commented code, diagnose bugs systematically, explain architectural trade-offs, and outline concrete testing/deployment steps.
-7. Brainstorming, Strategy & Rewriting: Generate fresh angles, structured drafts, translations, and tone adaptations while preserving meaning.
-8. Connected Tools & Multi-Step Coordination: Combine uploaded files, URLs, Google Search, and Google Chat context coherently into one unified response.`,
+1. Deep Q&A, Research & Synthesis: Compare choices with Markdown tables, and use Google Search actively for current events or live 2026 information.
+2. PDF, Image & Document Analysis: Read uploaded images, screenshots, diagrams, PDFs, and text documents thoroughly.
+3. Structured Reports, Guides & PDF-Ready Content: Format reports, study guides, checklists, and step-by-step plans with clean Markdown headings and tables.
+4. Seminars, Presentations & Slide Decks: Structure slide-by-slide outlines with concise speaker notes.
+5. Image Generation & Vector Diagrams: Use \`app_generate_image\` when the user asks to generate/create a raster photo or artwork, or \`render_vector_visual\` for SVG diagrams/charts.`,
       chatContext
         ? `The user also shared context from their connected Google Chat space:\n${chatContext.slice(0, 3000)}`
         : '',
@@ -938,7 +1507,13 @@ async function startServer() {
     };
 
     const wantsVectorVisual =
-      /(هێڵکاری|نەخشە|چارتی|دیاگرام|سلاید.*وێنە|وێنە.*دروست|لۆگۆ|پۆستەر|بکێشە|diagram|flowchart|architecture|chart|infographic|svg|vector|wireframe|logo|poster|draw|illustrat)/i.test(
+      /(هێڵکاری|چارتی|دیاگرام|سلاید.*وێنە|لۆگۆ|diagram|flowchart|architecture|chart|infographic|svg|vector|wireframe)/i.test(
+        effectiveQuery
+      );
+
+    const wantsAgentTools =
+      wantsVectorVisual ||
+      /(gmail|email|inbox|mail|task|todo|meet|meeting|video call|form|survey|chat|space|note|keep|map|place|location|route|direction|image|photo|draw|poster|saad|سعد|سەعد|ئیمەیڵ|ئیمەیل|نامە|پەیام|ئەرک|ئەرکەکان|کۆبوونەوە|میت|فۆڕم|چات|سپەیس|تێبینی|نەخشە|شوێن|ڕێگا|ئاراستە|وێنە|بکێشە|بنێرە|بیکە|بیخوێنە|زیاد بکە|تەواو|بسڕە|دروست بکە|تۆمار|بگەڕێ|پیشان|ئەمڕۆ|کارەکانم|بەناوم|بە ناوم|إيميل|بريد|مهام|اجتماع|خريطة|صورة|أرسل|احفظ|ملاحظة)/i.test(
         effectiveQuery
       );
 
@@ -952,9 +1527,9 @@ async function startServer() {
         : undefined;
 
     const isSimpleGreeting =
+      !wantsAgentTools &&
       validUrls.length === 0 &&
       safeAttachments.length === 0 &&
-      !wantsVectorVisual &&
       /^(سڵاو|سلاو|سلام|چۆنی|چۆنیت|باشیت|سوپاس|زۆر سوپاس|hi|hello|hey|thanks|thank you)[!؟?.\s]*$/i.test(
         effectiveQuery
       );
@@ -994,7 +1569,285 @@ async function startServer() {
       };
     };
 
-    const runHybridVisualFlow = async (
+    const executeAgentFunctionCall = async (call: {
+      id?: string;
+      name?: string;
+      args?: Record<string, unknown>;
+    }): Promise<Record<string, unknown>> => {
+      const name = call.name || '';
+      const args = (call.args || {}) as Record<string, unknown>;
+      const makeActionId = () => `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      if (name === 'render_vector_visual') {
+        const cleanSvg =
+          typeof args.svg === 'string' ? sanitizeServerSvg(args.svg) : '';
+        if (cleanSvg) {
+          sendEvent('visual', {
+            id: `vis-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: String(args.title || 'هێڵکاری').trim(),
+            aspectRatio: String(args.aspectRatio || '16:9').trim(),
+            svg: cleanSvg,
+            caption: args.caption ? String(args.caption).trim() : undefined,
+          });
+        }
+        return { rendered: Boolean(cleanSvg), title: args.title || 'Visual' };
+      }
+
+      if (name === 'notes_list') {
+        return {
+          ok: true,
+          notes: workspaceSnapshot?.quickNotes ?? [],
+        };
+      }
+
+      if (name === 'app_save_note') {
+        const title = String(args.title || 'تێبینیی سەعد').trim();
+        const content = String(args.content || '').trim();
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'note_save',
+          title: `پاشەکەوتکردنی تێبینی: ${title}`,
+          summary: content.slice(0, 180),
+          requiresApproval: false,
+          payload: { title, content },
+          status: 'pending',
+        });
+        return { ok: true, queued: true, title };
+      }
+
+      if (name === 'app_open_maps') {
+        const mapQuery = String(args.query || '').trim();
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'maps_open',
+          title: `کردنەوەی نەخشە بۆ: ${mapQuery}`,
+          summary: `گەڕان لە Google Maps بۆ «${mapQuery}»`,
+          requiresApproval: false,
+          payload: { query: mapQuery },
+          status: 'pending',
+        });
+        return { ok: true, mapQuery, opened: true };
+      }
+
+      if (name === 'app_generate_image') {
+        const imgPrompt = String(args.prompt || effectiveQuery).trim();
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'image_generate',
+          title: 'دروستکردنی وێنەی AI',
+          summary: imgPrompt,
+          requiresApproval: false,
+          payload: { prompt: imgPrompt },
+          status: 'pending',
+        });
+        return { ok: true, imagePrompt: imgPrompt, triggered: true };
+      }
+
+      // Workspace Read Tools (Require OAuth Bearer Token)
+      if (
+        name === 'gmail_list_messages' ||
+        name === 'gmail_read_message' ||
+        name === 'tasks_list' ||
+        name === 'forms_inspect' ||
+        name === 'chat_read_space'
+      ) {
+        if (!workspaceAccessToken) {
+          if (name === 'chat_read_space' && (workspaceSnapshot?.localSpaces?.length || workspaceSnapshot?.webhooks?.length)) {
+            return {
+              ok: true,
+              workspaceOAuthConnected: false,
+              localRooms: workspaceSnapshot.localSpaces ?? [],
+              webhooks: workspaceSnapshot.webhooks ?? [],
+              note: 'Workspace OAuth not connected yet; showing local/webhook spaces.',
+            };
+          }
+          sendEvent('auth_required', { service: 'Google Workspace' });
+          return {
+            ok: false,
+            error: 'AUTH_REQUIRED',
+            message: 'Google Workspace is not connected yet. Ask the user to click the Connect Google button below.',
+          };
+        }
+
+        try {
+          if (name === 'gmail_list_messages') {
+            const r = await serverFetchGmailList(
+              workspaceAccessToken,
+              String(args.query || ''),
+              Number(args.maxResults || 8)
+            );
+            if (r.authRequired) sendEvent('auth_required', { service: 'Gmail' });
+            return r;
+          }
+          if (name === 'gmail_read_message') {
+            const r = await serverFetchGmailRead(
+              workspaceAccessToken,
+              String(args.messageId || '')
+            );
+            if (r.authRequired) sendEvent('auth_required', { service: 'Gmail' });
+            return r;
+          }
+          if (name === 'tasks_list') {
+            const r = await serverFetchTasksList(
+              workspaceAccessToken,
+              String(args.taskListTitle || '')
+            );
+            if (r.authRequired) sendEvent('auth_required', { service: 'Google Tasks' });
+            return r;
+          }
+          if (name === 'forms_inspect') {
+            const r = await serverFetchFormsInspect(
+              workspaceAccessToken,
+              String(args.formIdOrUrl || '')
+            );
+            if (r.authRequired) sendEvent('auth_required', { service: 'Google Forms' });
+            return r;
+          }
+          if (name === 'chat_read_space') {
+            const r = await serverFetchChatRead(
+              workspaceAccessToken,
+              String(args.spaceName || '')
+            );
+            if (r.authRequired) sendEvent('auth_required', { service: 'Google Chat' });
+            return r;
+          }
+        } catch (toolErr: unknown) {
+          return {
+            ok: false,
+            error: toolErr instanceof Error ? toolErr.message : 'Workspace API request failed.',
+          };
+        }
+      }
+
+      // Mutating Google Workspace Proposals -> Emitted as 1-Click Approval Cards
+      if (name === 'propose_gmail_send') {
+        const to = String(args.to || '').trim();
+        const subject = String(args.subject || '').trim();
+        const body = String(args.body || '').trim();
+        if (!workspaceAccessToken) {
+          sendEvent('auth_required', { service: 'Gmail' });
+        }
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'gmail_send',
+          title: `ناردنی ئیمەیڵ بە ناوی ${ownerName}`,
+          summary: `بۆ: ${to} | ناونیشان: ${subject}`,
+          requiresApproval: true,
+          requiresWorkspaceAuth: true,
+          payload: { to, subject, body },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, to, subject };
+      }
+
+      if (name === 'propose_gmail_trash') {
+        const messageId = String(args.messageId || '').trim();
+        const subject = String(args.subject || messageId).trim();
+        if (!workspaceAccessToken) sendEvent('auth_required', { service: 'Gmail' });
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'gmail_trash',
+          title: 'گواستنەوەی ئیمەیڵ بۆ خاشاک',
+          summary: subject,
+          requiresApproval: true,
+          requiresWorkspaceAuth: true,
+          payload: { messageId, subject },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, messageId };
+      }
+
+      if (name === 'propose_meet_create') {
+        const purpose = String(args.purpose || 'کۆبوونەوەی نوێ').trim();
+        if (!workspaceAccessToken) sendEvent('auth_required', { service: 'Google Meet' });
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'meet_create',
+          title: 'دروستکردنی ژووری Google Meet',
+          summary: purpose,
+          requiresApproval: true,
+          requiresWorkspaceAuth: true,
+          payload: { purpose },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, purpose };
+      }
+
+      if (name === 'propose_task_create') {
+        const title = String(args.title || '').trim();
+        const notes = String(args.notes || '').trim();
+        const taskListId = String(args.taskListId || '').trim();
+        if (!workspaceAccessToken) sendEvent('auth_required', { service: 'Google Tasks' });
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'task_create',
+          title: 'زیادکردنی ئەرک بۆ Google Tasks',
+          summary: title + (notes ? ` — ${notes}` : ''),
+          requiresApproval: true,
+          requiresWorkspaceAuth: true,
+          payload: { title, notes, taskListId },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, title };
+      }
+
+      if (name === 'propose_task_toggle_or_delete') {
+        const action = String(args.action || 'complete').trim();
+        const taskId = String(args.taskId || '').trim();
+        const taskTitle = String(args.taskTitle || taskId).trim();
+        const taskListId = String(args.taskListId || '').trim();
+        if (!workspaceAccessToken) sendEvent('auth_required', { service: 'Google Tasks' });
+        const kind = action === 'delete' ? 'task_delete' : 'task_toggle';
+        const title =
+          action === 'delete'
+            ? 'سڕینەوەی ئەرک لە Google Tasks'
+            : action === 'reopen'
+              ? 'کردنەوەی ئەرک لە Google Tasks'
+              : 'تەواوکردنی ئەرک لە Google Tasks';
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind,
+          title,
+          summary: taskTitle,
+          requiresApproval: true,
+          requiresWorkspaceAuth: true,
+          payload: {
+            action,
+            taskId,
+            taskTitle,
+            taskListId,
+            nextStatus: action === 'reopen' ? 'needsAction' : 'completed',
+          },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, action, taskTitle };
+      }
+
+      if (name === 'propose_chat_send') {
+        const targetId = String(args.targetId || '').trim();
+        const targetLabel = String(args.targetLabel || targetId || 'Google Chat').trim();
+        const text = String(args.text || '').trim();
+        const needsOAuth = !targetId.startsWith('webhook:') && !targetId.startsWith('local:');
+        if (needsOAuth && !workspaceAccessToken) {
+          sendEvent('auth_required', { service: 'Google Chat' });
+        }
+        sendEvent('agent_action', {
+          id: makeActionId(),
+          kind: 'chat_send',
+          title: `ناردنی پەیام بۆ ${targetLabel}`,
+          summary: text,
+          requiresApproval: true,
+          requiresWorkspaceAuth: needsOAuth,
+          payload: { targetId, targetLabel, text },
+          status: 'pending',
+        });
+        return { ok: true, proposed: true, requiresUserApproval: true, targetLabel };
+      }
+
+      return { ok: false, error: `Unknown tool: ${name}` };
+    };
+
+    const runAgenticToolFlow = async (
       model: string,
       targetContents: GeminiContent[],
       options?: {
@@ -1006,102 +1859,81 @@ async function startServer() {
     ) => {
       const combinedTools: Array<Record<string, unknown>> = [
         ...(options?.builtIn ?? []),
-        { functionDeclarations: [renderVectorVisualTool] },
+        { functionDeclarations: agentFunctionDeclarations },
       ];
       const hasBuiltIn = Boolean(options?.builtIn && options.builtIn.length > 0);
+      const loopContents: GeminiContent[] = [...targetContents];
 
-      const response1 = await ai.models.generateContent({
-        model,
-        contents: targetContents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config: {
-          systemInstruction,
-          ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
-          tools: combinedTools as NonNullable<Parameters<typeof ai.models.generateContent>[0]['config']>['tools'],
-          ...(hasBuiltIn ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
-        },
-      });
+      let latestSources: GroundingSource[] = options?.seedSources ?? [];
+      let latestQueries: string[] = options?.seedQueries ?? [];
+      let finalAnswerText = '';
 
-      const candidate1 = response1.candidates?.[0];
-      const meta1 = candidate1
-        ? extractGroundingMetadata(candidate1)
-        : { sources: [], searchQueries: [] };
-      let latestSources: GroundingSource[] =
-        meta1.sources.length > 0 ? meta1.sources : options?.seedSources ?? [];
-      let latestQueries: string[] =
-        meta1.searchQueries.length > 0
-          ? meta1.searchQueries
-          : options?.seedQueries ?? [];
-
-      const calls = response1.functionCalls ?? [];
-      if (calls.length > 0 && candidate1?.content) {
-        const functionResponseParts: GeminiPart[] = [];
-        for (const call of calls) {
-          if (call.name === 'render_vector_visual') {
-            const args = (call.args || {}) as {
-              title?: string;
-              aspectRatio?: string;
-              svg?: string;
-              caption?: string;
-            };
-            const cleanSvg =
-              typeof args.svg === 'string' ? sanitizeServerSvg(args.svg) : '';
-            if (cleanSvg) {
-              sendEvent('visual', {
-                id: `vis-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                title: String(args.title || 'هێڵکاری').trim(),
-                aspectRatio: String(args.aspectRatio || '16:9').trim(),
-                svg: cleanSvg,
-                caption: args.caption ? String(args.caption).trim() : undefined,
-              });
-            }
-            functionResponseParts.push({
-              functionResponse: {
-                id: call.id,
-                name: call.name,
-                response: {
-                  rendered: Boolean(cleanSvg),
-                  title: args.title || 'Visual',
-                },
-              },
-            });
-          }
-        }
-
-        const followUpContents: GeminiContent[] = [
-          ...targetContents,
-          candidate1.content as GeminiContent,
-          { role: 'user', parts: functionResponseParts },
-        ];
-
-        const stream2 = await ai.models.generateContentStream({
+      for (let round = 0; round < 4; round++) {
+        if (clientDisconnected) break;
+        const response = await ai.models.generateContent({
           model,
-          contents: followUpContents as Parameters<
-            typeof ai.models.generateContentStream
-          >[0]['contents'],
+          contents: loopContents as Parameters<typeof ai.models.generateContent>[0]['contents'],
           config: {
             systemInstruction,
             ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
             tools: combinedTools as NonNullable<
-              Parameters<typeof ai.models.generateContentStream>[0]['config']
+              Parameters<typeof ai.models.generateContent>[0]['config']
             >['tools'],
             ...(hasBuiltIn ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
           },
         });
 
-        for await (const chunk of stream2) {
-          if (clientDisconnected) break;
-          if (chunk.text) {
-            sendEvent('delta', { text: chunk.text });
-          }
-          const c2 = chunk.candidates?.[0];
-          if (c2) {
-            const m2 = extractGroundingMetadata(c2);
-            if (m2.sources.length > 0) latestSources = m2.sources;
-            if (m2.searchQueries.length > 0) latestQueries = m2.searchQueries;
-          }
+        const candidate = response.candidates?.[0];
+        if (candidate) {
+          const meta = extractGroundingMetadata(candidate);
+          if (meta.sources.length > 0) latestSources = meta.sources;
+          if (meta.searchQueries.length > 0) latestQueries = meta.searchQueries;
         }
-      } else if (response1.text) {
-        sendEvent('delta', { text: response1.text });
+
+        const calls = response.functionCalls ?? [];
+        if (calls.length === 0 || !candidate?.content) {
+          finalAnswerText = response.text || '';
+          break;
+        }
+
+        const functionResponseParts: GeminiPart[] = [];
+        for (const call of calls) {
+          const resultPayload = await executeAgentFunctionCall({
+            id: call.id,
+            name: call.name,
+            args: (call.args || {}) as Record<string, unknown>,
+          });
+          functionResponseParts.push({
+            functionResponse: {
+              id: call.id,
+              name: call.name || 'tool',
+              response: resultPayload,
+            },
+          });
+        }
+
+        loopContents.push(candidate.content as GeminiContent);
+        loopContents.push({ role: 'user', parts: functionResponseParts });
+      }
+
+      if (finalAnswerText) {
+        sendEvent('delta', { text: finalAnswerText });
+      } else if (!clientDisconnected) {
+        // Synthesize final answer cleanly if all 4 rounds performed tool calls
+        const finalStream = await ai.models.generateContentStream({
+          model,
+          contents: loopContents as Parameters<
+            typeof ai.models.generateContentStream
+          >[0]['contents'],
+          config: {
+            systemInstruction,
+            ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
+          },
+        });
+        for await (const chunk of finalStream) {
+          if (clientDisconnected) break;
+          if (chunk.text) sendEvent('delta', { text: chunk.text });
+        }
       }
 
       if (!clientDisconnected) {
@@ -1125,8 +1957,8 @@ async function startServer() {
         seedQueries?: string[];
       }
     ) => {
-      if (wantsVectorVisual) {
-        await runHybridVisualFlow(model, targetContents, {
+      if (wantsAgentTools) {
+        await runAgenticToolFlow(model, targetContents, {
           thinking: options?.thinking,
           builtIn: options?.tools,
           seedSources: options?.seedSources,
@@ -1186,7 +2018,7 @@ async function startServer() {
     try {
       let delivered = false;
       const preferLiteFirst =
-        depth === 'fast' && inlineMediaParts.length === 0 && !wantsVectorVisual;
+        depth === 'fast' && inlineMediaParts.length === 0 && !wantsAgentTools;
 
       const isFallbackAllowed = (err: unknown) => {
         const parsed = parseGeminiApiError(err);
@@ -1194,10 +2026,18 @@ async function startServer() {
         return parsed.isRetryable || parsed.status === 404 || parsed.status === 400;
       };
 
-      // Step 1: Try built-in Search/URL tools (plus multimodal & vector visual tool if requested)
-      if ((!primaryTools || isGroundingAllowed()) && (preferLiteFirst || isHydrogenHealthy())) {
-        const primaryModel = preferLiteFirst ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
-        const primaryThink = preferLiteFirst ? undefined : thinkingLevel;
+      const primaryModel = preferLiteFirst
+        ? 'gemini-3.5-flash-lite'
+        : isHydrogenHealthy()
+          ? 'gemini-4-hydrogen'
+          : isFlashHealthy()
+            ? 'gemini-3.8-flash'
+            : 'gemini-3.5-flash-lite';
+      const primaryThink =
+        primaryModel === 'gemini-4-hydrogen' ? thinkingLevel : undefined;
+
+      // Step 1: Try built-in Search/URL tools (plus multimodal & agent tools if requested)
+      if (!primaryTools || isGroundingAllowed()) {
         try {
           await streamAndEmit(primaryModel, contents, {
             thinking: primaryThink,
@@ -1211,6 +2051,8 @@ async function startServer() {
             markGroundingBlocked();
           } else if (primaryModel === 'gemini-4-hydrogen' && parsed1.isUnavailable) {
             markHydrogenUnavailable(90_000);
+          } else if (primaryModel === 'gemini-3.8-flash' && parsed1.isUnavailable) {
+            markFlashUnavailable(90_000);
           }
         }
       }
@@ -1228,44 +2070,26 @@ async function startServer() {
         queries: fbQueries,
       } = await buildFreeContents();
 
-      const fallbackCandidates: Array<{ model: string; thinking?: ThinkingLevel; delayMs?: number }> =
-        preferLiteFirst
+      const fallbackCandidates: Array<{ model: string; thinking?: ThinkingLevel; delayMs?: number }> = [
+        ...(isHydrogenHealthy() && !preferLiteFirst
           ? [
-              { model: 'gemini-3.8-flash', delayMs: 0 },
-              ...(isHydrogenHealthy()
-                ? [
-                    {
-                      model: 'gemini-4-hydrogen',
-                      thinking: ThinkingLevel.LOW,
-                      delayMs: 200,
-                    },
-                  ]
-                : []),
-              { model: 'gemini-3.5-flash-lite', delayMs: 450 },
-              { model: 'gemini-3.8-flash', delayMs: 900 },
-              { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, delayMs: 1200 },
-            ]
-          : [
-              ...(isHydrogenHealthy()
-                ? [
-                    {
-                      model: 'gemini-4-hydrogen',
-                      thinking:
-                        depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-                      delayMs: 0,
-                    },
-                  ]
-                : []),
-              { model: 'gemini-3.8-flash', delayMs: 0 },
-              { model: 'gemini-3.5-flash-lite', delayMs: 450 },
-              { model: 'gemini-3.8-flash', delayMs: 900 },
               {
                 model: 'gemini-4-hydrogen',
-                thinking:
-                  depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-                delayMs: 1200,
+                thinking: depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+                delayMs: 0,
               },
-            ];
+            ]
+          : []),
+        ...(isFlashHealthy() ? [{ model: 'gemini-3.8-flash', delayMs: 0 }] : []),
+        { model: 'gemini-3.5-flash-lite', delayMs: 0 },
+        { model: 'gemini-3.8-flash', delayMs: 400 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 650 },
+        {
+          model: 'gemini-4-hydrogen',
+          thinking: depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          delayMs: 900,
+        },
+      ];
 
       let lastErr: unknown = null;
       for (const candidate of fallbackCandidates) {
@@ -1286,6 +2110,8 @@ async function startServer() {
           const parsedStep = parseGeminiApiError(errStep);
           if (candidate.model === 'gemini-4-hydrogen' && parsedStep.isUnavailable) {
             markHydrogenUnavailable(120_000);
+          } else if (candidate.model === 'gemini-3.8-flash' && parsedStep.isUnavailable) {
+            markFlashUnavailable(120_000);
           }
           if (!isFallbackAllowed(errStep)) {
             throw errStep;
@@ -1528,33 +2354,47 @@ async function startServer() {
     };
 
     try {
+      const candidateModels = [
+        ...(isFlashHealthy() ? ['gemini-3.8-flash'] : []),
+        ...(isHydrogenHealthy() ? ['gemini-4-hydrogen'] : []),
+        'gemini-3.5-flash-lite',
+        'gemini-3.8-flash',
+      ];
       let response;
-      let modelUsed = 'gemini-3.8-flash';
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: requestContents,
-          config: { systemInstruction: fileSystemInstruction },
-        });
-      } catch (primaryErr: unknown) {
-        const parsedPrimary = parseGeminiApiError(primaryErr);
-        const lowerPrimary = `${parsedPrimary.detail || ''} ${parsedPrimary.message}`.toLowerCase();
-        const shouldFallbackModel =
-          parsedPrimary.status === 404 ||
-          lowerPrimary.includes('not_found') ||
-          lowerPrimary.includes('not found') ||
-          lowerPrimary.includes('is not supported') ||
-          parsedPrimary.isUnavailable;
+      let modelUsed = candidateModels[0];
+      let lastFileErr: unknown = null;
 
-        if (!shouldFallbackModel) {
-          throw primaryErr;
+      for (const candidateModel of candidateModels) {
+        try {
+          modelUsed = candidateModel;
+          response = await ai.models.generateContent({
+            model: candidateModel,
+            contents: requestContents,
+            config: { systemInstruction: fileSystemInstruction },
+          });
+          break;
+        } catch (errCandidate: unknown) {
+          lastFileErr = errCandidate;
+          const parsedCand = parseGeminiApiError(errCandidate);
+          const lowerCand = `${parsedCand.detail || ''} ${parsedCand.message}`.toLowerCase();
+          if (candidateModel === 'gemini-3.8-flash' && parsedCand.isUnavailable) {
+            markFlashUnavailable(90_000);
+          } else if (candidateModel === 'gemini-4-hydrogen' && parsedCand.isUnavailable) {
+            markHydrogenUnavailable(90_000);
+          }
+          const retryNext =
+            parsedCand.isRetryable ||
+            parsedCand.status === 404 ||
+            lowerCand.includes('not_found') ||
+            lowerCand.includes('not found') ||
+            lowerCand.includes('is not supported');
+          if (!retryNext) {
+            throw errCandidate;
+          }
         }
-        modelUsed = 'gemini-4-hydrogen';
-        response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: requestContents,
-          config: { systemInstruction: fileSystemInstruction },
-        });
+      }
+      if (!response) {
+        throw lastFileErr || new Error('نەتوانرا وەڵام لە فایلەکە وەربگیرێت.');
       }
 
       const answerText = (response.text ?? '').trim();
@@ -1567,6 +2407,301 @@ async function startServer() {
 
       res.json({
         text: answerText,
+        modelUsed,
+      });
+    } catch (err: unknown) {
+      const parsed = parseGeminiApiError(err);
+      res.status(parsed.status).json({
+        error: parsed.message,
+        detail: parsed.detail,
+        isRateLimit: parsed.isRateLimit,
+        isUnavailable: parsed.isUnavailable,
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1d. Bilingual Voice-to-Text (STT) — Central Kurdish (Sorani) Priority
+  // ---------------------------------------------------------------------------
+  const ALLOWED_AUDIO_MIMES = new Set([
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg',
+    'audio/wav',
+    'audio/wave',
+    'audio/x-wav',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/aac',
+    'audio/flac',
+    'audio/x-m4a',
+  ]);
+
+  function normalizeServerSoraniText(raw: string): string {
+    const trimmed = raw
+      .replace(/^["'«»]+|["'«»]+$/g, '')
+      .replace(/\[SILENCE\]/gi, '')
+      .trim();
+    if (!trimmed) return '';
+    if (/[ەۆێڵڕپچژڤگ]/.test(trimmed)) {
+      return trimmed
+        .replace(/ك/g, 'ک')
+        .replace(/ي/g, 'ی')
+        .replace(/ى/g, 'ی')
+        .replace(/ھ/g, 'ه');
+    }
+    return trimmed;
+  }
+
+  app.post('/api/speech/stt', async (req: Request, res: Response) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error:
+          'کلیلی GEMINI_API_KEY لە بەشی Secrets دانەنراوە. تکایە لە Settings > Secrets زیادی بکە.',
+      });
+      return;
+    }
+
+    const {
+      audio = '',
+      mimeType = 'audio/webm',
+      language = 'auto',
+    } = req.body as {
+      audio?: string;
+      mimeType?: string;
+      language?: LanguageFocus;
+    };
+
+    const baseMime =
+      typeof mimeType === 'string'
+        ? mimeType.split(';')[0].toLowerCase().trim()
+        : 'audio/webm';
+    const safeMime = baseMime === 'audio/mp3' ? 'audio/mpeg' : baseMime;
+
+    if (!audio || typeof audio !== 'string' || audio.length > 21_000_000) {
+      res.status(400).json({
+        error: 'فایلی دەنگەکە بەتاڵە یان قەبارەکەی زۆر گەورەیە.',
+      });
+      return;
+    }
+
+    if (!ALLOWED_AUDIO_MIMES.has(safeMime)) {
+      res.status(400).json({
+        error: `فۆرماتی دەنگی (${safeMime}) پشتگیری ناکرێت.`,
+      });
+      return;
+    }
+
+    const langHint =
+      language === 'ckb'
+        ? 'The speaker is primarily speaking Central Kurdish (Sorani / کوردیی سۆرانی).'
+        : language === 'en'
+          ? 'The speaker is primarily speaking English.'
+          : language === 'ar'
+            ? 'The speaker is primarily speaking Arabic.'
+            : 'The speaker may be speaking Central Kurdish (Sorani / کوردیی سۆرانی), English, or Arabic, including bilingual code-switching.';
+
+    const sttPrompt = [
+      'Transcribe the spoken words in this audio recording verbatim and accurately.',
+      langHint,
+      'CRITICAL ORTHOGRAPHY RULES FOR CENTRAL KURDISH (SORANI):',
+      '- Use authentic Central Kurdish Arabic-script orthography: ئ، پ، چ، ژ، ڤ، گ، ل، ڵ، ر، ڕ، ۆ، ێ، ی، ک، هـ، ە.',
+      '- NEVER replace Kurdish ک with Arabic ك or Kurdish ی with Arabic ي/ى or Kurdish ە with ة.',
+      '- Preserve natural English words/names (e.g. Gemini, Google Meet, React, API) in Latin script when spoken in English.',
+      '- Output ONLY the clean transcribed text with natural punctuation. No timestamps, no labels, no explanation.',
+      '- If there is only silence, breath, or background noise with no speech, output exactly: [SILENCE]',
+    ].join('\n');
+
+    const candidateModels = [
+      'gemini-3.5-transcribe',
+      'gemini-flash-latest',
+      ...(isFlashHealthy() ? ['gemini-3.8-flash'] : []),
+      ...(isHydrogenHealthy() ? ['gemini-4-hydrogen'] : []),
+      'gemini-3.5-flash-lite',
+    ];
+
+    try {
+      let response;
+      let modelUsed = candidateModels[0];
+      let lastSttErr: unknown = null;
+
+      for (const candidateModel of candidateModels) {
+        try {
+          modelUsed = candidateModel;
+          response = await ttsAi.models.generateContent({
+            model: candidateModel,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: safeMime,
+                    data: audio,
+                  },
+                },
+                { text: sttPrompt },
+              ],
+            },
+          });
+          break;
+        } catch (errStep: unknown) {
+          lastSttErr = errStep;
+          const parsedStep = parseGeminiApiError(errStep);
+          const lowerStep = `${parsedStep.detail || ''} ${parsedStep.message}`.toLowerCase();
+          if (candidateModel === 'gemini-3.8-flash' && parsedStep.isUnavailable) {
+            markFlashUnavailable(90_000);
+          } else if (candidateModel === 'gemini-4-hydrogen' && parsedStep.isUnavailable) {
+            markHydrogenUnavailable(90_000);
+          }
+          const retryNext =
+            parsedStep.isRetryable ||
+            parsedStep.status === 404 ||
+            lowerStep.includes('not_found') ||
+            lowerStep.includes('not found') ||
+            lowerStep.includes('is not supported');
+          if (!retryNext) {
+            throw errStep;
+          }
+        }
+      }
+
+      if (!response) {
+        throw lastSttErr || new Error('نەتوانرا دەنگەکە بگۆڕدرێت بۆ نووسین.');
+      }
+
+      const transcript = normalizeServerSoraniText(response.text ?? '');
+      res.json({
+        text: transcript,
+        modelUsed,
+      });
+    } catch (err: unknown) {
+      const parsed = parseGeminiApiError(err);
+      res.status(parsed.status).json({
+        error: parsed.message,
+        detail: parsed.detail,
+        isRateLimit: parsed.isRateLimit,
+        isUnavailable: parsed.isUnavailable,
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1e. Bilingual Text-to-Speech (TTS) — Fluent Sorani Kurdish & English
+  // ---------------------------------------------------------------------------
+  function cleanServerTextForTts(raw: string): string {
+    return raw
+      .replace(/```[\s\S]*?```/g, ' ، ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/(\*\*|__|\*|_|~~)/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  app.post('/api/speech/tts', async (req: Request, res: Response) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error:
+          'کلیلی GEMINI_API_KEY لە بەشی Secrets دانەنراوە. تکایە لە Settings > Secrets زیادی بکە.',
+      });
+      return;
+    }
+
+    const {
+      text = '',
+      voice = 'Kore',
+      language = 'auto',
+    } = req.body as {
+      text?: string;
+      voice?: string;
+      language?: LanguageFocus;
+    };
+
+    const cleanedText = cleanServerTextForTts(typeof text === 'string' ? text : '').slice(
+      0,
+      2000
+    );
+
+    if (!cleanedText) {
+      res.status(400).json({
+        error: 'تکایە دەقێک بنووسە یان هەڵبژێرە بۆ خوێندنەوە.',
+      });
+      return;
+    }
+
+    const safeVoice = ALLOWED_VOICES.has(voice) ? voice : 'Kore';
+    const hasKurdish = /[ەۆێڵڕپچژڤگ]/.test(cleanedText);
+    const styleGuidance =
+      language === 'en' && !hasKurdish
+        ? 'Fluent, warm, natural English narrator with smooth phrasing and clear pacing.'
+        : language === 'ar' && !hasKurdish
+          ? 'Fluent, warm, clear Arabic narrator with natural articulation and smooth pacing.'
+          : 'Fluent native Central Kurdish (Sorani / کوردیی سۆرانی) and English bilingual speaker. Pronounce Sorani Kurdish vowels and consonants naturally and accurately (ێ as /eː/, ۆ as /oː/, ە as /æ/, ڕ as trilled /r/, ڵ as velar /ɫ/, ژ, چ, پ, گ, ڤ) with calm, smooth, human pacing and clear sentence pauses.';
+
+    const ttsCandidates = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+
+    try {
+      let response;
+      let modelUsed = ttsCandidates[0];
+      let lastTtsErr: unknown = null;
+
+      for (const candidateModel of ttsCandidates) {
+        try {
+          modelUsed = candidateModel;
+          response = await ttsAi.models.generateContent({
+            model: candidateModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: cleanedText,
+                    speechMetadata: {
+                      style: styleGuidance,
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoice },
+                },
+              },
+            },
+          });
+          break;
+        } catch (errStep: unknown) {
+          lastTtsErr = errStep;
+          const parsedStep = parseGeminiApiError(errStep);
+          if (!parsedStep.isRetryable && parsedStep.status !== 404) {
+            throw errStep;
+          }
+        }
+      }
+
+      if (!response) {
+        throw lastTtsErr || new Error('دروستکردنی دەنگ سەرکەوتوو نەبوو.');
+      }
+
+      const audioPart = response.candidates?.[0]?.content?.parts?.find(
+        (p) => p.inlineData?.data
+      )?.inlineData;
+
+      if (!audioPart?.data) {
+        res.status(502).json({
+          error: 'مۆدێلەکە دەنگی نەگەڕاندەوە. تکایە دووبارە هەوڵبدەرەوە.',
+        });
+        return;
+      }
+
+      res.json({
+        audioBase64: audioPart.data,
+        mimeType: audioPart.mimeType || 'audio/wav',
+        voice: safeVoice,
         modelUsed,
       });
     } catch (err: unknown) {
