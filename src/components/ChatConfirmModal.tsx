@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Send, X } from 'lucide-react';
-import type { GoogleChatSpace, GoogleChatWebhook } from '../types/app';
+import type {
+  GoogleChatSpace,
+  GoogleChatWebhook,
+  LocalChatSpace,
+} from '../types/app';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface ChatConfirmModalProps {
@@ -8,6 +12,7 @@ interface ChatConfirmModalProps {
   initialText: string;
   spaces: GoogleChatSpace[];
   webhooks: GoogleChatWebhook[];
+  localSpaces?: LocalChatSpace[];
   selectedTargetId: string;
   hasChatToken: boolean;
   isConnectingChat: boolean;
@@ -22,6 +27,7 @@ export const ChatConfirmModal: React.FC<ChatConfirmModalProps> = ({
   initialText,
   spaces,
   webhooks,
+  localSpaces = [],
   selectedTargetId,
   hasChatToken,
   isConnectingChat,
@@ -52,8 +58,14 @@ export const ChatConfirmModal: React.FC<ChatConfirmModalProps> = ({
         label: `${wh.name} (Webhook)`,
       });
     }
+    for (const ls of localSpaces) {
+      list.push({
+        id: `local:${ls.id}`,
+        label: `${ls.name} (ژووری سەعد)`,
+      });
+    }
     return list;
-  }, [hasChatToken, spaces, webhooks]);
+  }, [hasChatToken, spaces, webhooks, localSpaces]);
 
   useEffect(() => {
     if (isOpen) {
@@ -188,7 +200,15 @@ export const ChatConfirmModal: React.FC<ChatConfirmModalProps> = ({
             <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-400">
               <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <span>
-                ئەم نامەیە ڕاستەوخۆ بۆ <strong className="text-slate-900 dark:text-slate-200">{activeSpaceTitle}</strong> دەنێردرێت و ئەندامانی سپەیسەکە دەیبینن.
+                {targetId.startsWith('local:') ? (
+                  <>
+                    ئەم نامەیە لە ژووری ناوخۆیی <strong className="text-slate-900 dark:text-slate-200">{activeSpaceTitle}</strong> پاشەکەوت دەکرێت.
+                  </>
+                ) : (
+                  <>
+                    ئەم نامەیە ڕاستەوخۆ بۆ <strong className="text-slate-900 dark:text-slate-200">{activeSpaceTitle}</strong> دەنێردرێت و ئەندامانی سپەیسەکە دەیبینن.
+                  </>
+                )}
               </span>
             </div>
           </>

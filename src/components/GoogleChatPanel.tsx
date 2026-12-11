@@ -34,8 +34,13 @@ import type {
   GoogleChatSpace,
   GoogleChatWebhook,
   LanguageFocus,
+  LocalChatSpace,
 } from '../types/app';
 import { GoogleSignInButton } from './GoogleSignInButton';
+
+const GOOGLE_CHAT_WEB_URL = 'https://chat.google.com/';
+const GMAIL_CHAT_SETTINGS_URL =
+  'https://mail.google.com/mail/u/0/#settings/chat';
 
 interface GoogleChatPanelProps {
   user: User | null;
@@ -51,19 +56,27 @@ interface GoogleChatPanelProps {
   webhooks: GoogleChatWebhook[];
   selectedWebhookId: string;
   webhookMessages: Record<string, GoogleChatMessage[]>;
+  localSpaces: LocalChatSpace[];
+  selectedLocalSpaceId: string;
   isLoadingSpaces: boolean;
   isLoadingMessages: boolean;
   chatError: GoogleChatApiError | Error | null;
+  chatTurnedOffNotice: boolean;
   language: LanguageFocus;
   onConnectGoogleAccount: () => Promise<User | null>;
   onConnectGoogleChat: () => Promise<string | null>;
   onDisconnectGoogle: () => Promise<void>;
   onClearAuthError: () => void;
+  onDismissChatTurnedOffNotice: () => void;
   onRefreshSpaces: () => Promise<void>;
   onSelectSpace: (spaceName: string) => void;
   onSelectWebhook: (webhookId: string) => void;
   onAddWebhook: (name: string, url: string) => void;
   onRemoveWebhook: (id: string) => void;
+  onSelectLocalSpace: (localSpaceId: string) => void;
+  onCreateLocalSpace: (name: string) => void;
+  onDeleteLocalSpace: (localSpaceId: string) => void;
+  onSendLocalMessage: (localSpaceId: string, text: string) => void;
   onRefreshMessages: () => Promise<void>;
   onRequestSendMessage: (targetId: string, text: string) => void;
   onSendSummaryToIntel: (prompt: string) => void;
@@ -83,29 +96,42 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
   webhooks,
   selectedWebhookId,
   webhookMessages,
+  localSpaces,
+  selectedLocalSpaceId,
   isLoadingSpaces,
   isLoadingMessages,
   chatError,
+  chatTurnedOffNotice,
   language,
   onConnectGoogleAccount,
   onConnectGoogleChat,
   onDisconnectGoogle,
   onClearAuthError,
+  onDismissChatTurnedOffNotice,
   onRefreshSpaces,
   onSelectSpace,
   onSelectWebhook,
   onAddWebhook,
   onRemoveWebhook,
+  onSelectLocalSpace,
+  onCreateLocalSpace,
+  onDeleteLocalSpace,
+  onSendLocalMessage,
   onRefreshMessages,
   onRequestSendMessage,
   onSendSummaryToIntel,
 }) => {
   const [spaceFilter, setSpaceFilter] = useState('');
   const [composerText, setComposerText] = useState('');
+  const [bypassHub, setBypassHub] = useState(false);
+
   const [webhookFormOpen, setWebhookFormOpen] = useState(false);
   const [webhookName, setWebhookName] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [webhookFormError, setWebhookFormError] = useState<string | null>(null);
+
+  const [localFormOpen, setLocalFormOpen] = useState(false);
+  const [localRoomName, setLocalRoomName] = useState('');
 
   const [aiResult, setAiResult] = useState<{
     text: string;
@@ -126,27 +152,64 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
     );
   }, [spaces, spaceFilter]);
 
+  const activeSpaceObj = useMemo(
+    () => spaces.find((s) => s.name === selectedSpace) || null,
+    [spaces, selectedSpace]
+  );
+
   const activeWebhook = useMemo(
     () => webhooks.find((w) => w.id === selectedWebhookId) || null,
     [webhooks, selectedWebhookId]
   );
 
-  const isUsingWebhook = Boolean(activeWebhook && (!hasChatToken || !selectedSpace));
-  const activeTargetId = isUsingWebhook
-    ? `webhook:${activeWebhook!.id}`
-    : selectedSpace;
+  const activeLocalSpace = useMemo(
+    () =>
+      localSpaces.find((s) => s.id === selectedLocalSpaceId) ||
+      localSpaces[0] ||
+      null,
+    [localSpaces, selectedLocalSpaceId]
+  );
 
-  const activeSpaceObj = spaces.find((s) => s.name === selectedSpace);
-  const activeSpaceLabel = isUsingWebhook
-    ? activeWebhook?.name || 'Webhook Space'
-    : activeSpaceObj?.displayName || activeSpaceObj?.name || 'سپەیس';
+  const isUsingWorkspace = Boolean(hasChatToken && activeSpaceObj);
+  const isUsingWebhook = Boolean(!isUsingWorkspace && activeWebhook);
+  const isUsingLocal = Boolean(
+    !isUsingWorkspace && !isUsingWebhook && activeLocalSpace
+  );
+
+  const activeTargetId = isUsingWorkspace
+    ? activeSpaceObj!.name
+    : isUsingWebhook
+      ? `webhook:${activeWebhook!.id}`
+      : activeLocalSpace
+        ? `local:${activeLocalSpace.id}`
+        : '';
+
+  const activeSpaceLabel = isUsingWorkspace
+    ? activeSpaceObj?.displayName || activeSpaceObj?.name || 'سپەیس'
+    : isUsingWebhook
+      ? activeWebhook?.name || 'Webhook Space'
+      : activeLocalSpace?.name || 'ژووری سەعد';
 
   const displayedMessages = useMemo(() => {
+    if (isUsingWorkspace) {
+      return messages;
+    }
     if (isUsingWebhook && activeWebhook) {
       return webhookMessages[activeWebhook.id] || [];
     }
-    return messages;
-  }, [isUsingWebhook, activeWebhook, webhookMessages, messages]);
+    if (isUsingLocal && activeLocalSpace) {
+      return activeLocalSpace.messages;
+    }
+    return [];
+  }, [
+    isUsingWorkspace,
+    isUsingWebhook,
+    isUsingLocal,
+    messages,
+    activeWebhook,
+    webhookMessages,
+    activeLocalSpace,
+  ]);
 
   const handleSaveWebhook = (e: React.FormEvent) => {
     e.preventDefault();
@@ -163,6 +226,15 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
     setWebhookName('');
     setWebhookUrl('');
     setWebhookFormOpen(false);
+  };
+
+  const handleCreateRoom = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = localRoomName.trim();
+    if (!trimmed) return;
+    onCreateLocalSpace(trimmed);
+    setLocalRoomName('');
+    setLocalFormOpen(false);
   };
 
   const runChatAiAction = async (
@@ -213,101 +285,90 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
     }
   };
 
-  const isNotConfiguredError =
-    chatError instanceof GoogleChatApiError && chatError.isChatAppNotConfigured;
+  const isTurnedOffErr =
+    chatTurnedOffNotice ||
+    (chatError instanceof GoogleChatApiError && chatError.isChatTurnedOff);
 
-  // Show unified setup/connection view when user has neither Workspace OAuth token nor an active Webhook Space selected
-  const showConnectionHub = !hasChatToken && !activeWebhook;
+  const visibleChatError =
+    chatError &&
+    !(chatError instanceof GoogleChatApiError && chatError.isChatTurnedOff)
+      ? chatError
+      : null;
+
+  const isNotConfiguredError =
+    visibleChatError instanceof GoogleChatApiError &&
+    visibleChatError.isChatAppNotConfigured;
+
+  const showConnectionHub =
+    !isSignedIn && !hasChatToken && !activeWebhook && !bypassHub;
 
   if (showConnectionHub) {
     return (
       <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-8 flex items-start sm:items-center justify-center">
         <div className="max-w-2xl w-full space-y-5">
-          {/* Step 1: Google Account Connection (Obstacle-Free) */}
+          {/* Step 1: Google Account Connection */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
-                {user?.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || 'Google'}
-                    className="w-11 h-11 rounded-full border border-slate-200 dark:border-slate-700 shrink-0"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <div className="w-11 h-11 rounded-2xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 flex items-center justify-center text-blue-700 dark:text-blue-400 shrink-0">
-                    <ShieldCheck className="w-5 h-5" />
-                  </div>
-                )}
+                <div className="w-11 h-11 rounded-2xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 flex items-center justify-center text-blue-700 dark:text-blue-400 shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
 
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50 truncate">
-                      {isSignedIn
-                        ? user?.displayName || 'هەژماری گۆگڵ بەستراوە'
-                        : 'بەستنەوە بە هەژماری Google'}
-                    </h2>
-                    {isSignedIn && (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    )}
-                  </div>
+                  <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-slate-50 truncate">
+                    بەستنەوە بە هەژماری Google
+                  </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                    {isSignedIn
-                      ? user?.email
-                      : 'چوونەژوورەوەی خێرای گۆگڵ بێ بەربەستی تاقیکردنەوە و 403'}
+                    چوونەژوورەوەی خێرای گۆگڵ بێ بەربەستی تاقیکردنەوە و 403
                   </p>
                 </div>
               </div>
 
-              {isSignedIn ? (
-                <button
-                  type="button"
-                  onClick={() => void onDisconnectGoogle()}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center gap-1.5"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>چوونەدەرەوە</span>
-                </button>
-              ) : (
-                <GoogleSignInButton
-                  onClick={() => void onConnectGoogleAccount()}
-                  loading={isSigningIn}
-                  label="Sign in with Google"
-                />
-              )}
+              <GoogleSignInButton
+                onClick={() => void onConnectGoogleAccount()}
+                loading={isSigningIn}
+                label="Sign in with Google"
+              />
             </div>
 
-            {!isSignedIn && (
-              <div className="space-y-2.5 rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/25 p-3.5">
-                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  زۆر گرنگ پێش کلیککردن لە Sign in with Google:
-                </p>
-                <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                  کاتێک شاشەی <strong>«لم يخضع هذا التطبيق لمراجعة Google»</strong> دەرکەوت:
-                </p>
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-semibold">
-                    <span>✕ کلیک لە دوگمە شینەکە («الرجوع إلى الوضع الآمن») مەکە — دەتباتە ناو support.google.com</span>
+            <div className="space-y-2.5 rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/25 p-3.5">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                زۆر گرنگ پێش کلیککردن لە Sign in with Google:
+              </p>
+              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                کاتێک شاشەی <strong>«لم يخضع هذا التطبيق لمراجعة Google»</strong> دەرکەوت:
+              </p>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-semibold">
+                  <span>
+                    ✕ کلیک لە دوگمە شینەکە («الرجوع إلى الوضع الآمن») مەکە — دەتباتە ناو support.google.com
                   </span>
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-semibold">
-                    <span>✓ کلیک لە وشەی «متابعة» بکە لە لای چەپ تا ببەسترێتەوە</span>
-                  </span>
-                </div>
-                <div className="pt-1 flex flex-wrap items-center gap-3">
-                  <a
-                    href={GOOGLE_AUTH_AUDIENCE_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    <span>لابردنی یەکجاری ئەم شاشەیە (Publish App لە Google Cloud)</span>
-                  </a>
-                </div>
+                </span>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-semibold">
+                  <span>✓ کلیک لە وشەی «متابعة» بکە لە لای چەپ تا ببەسترێتەوە</span>
+                </span>
               </div>
-            )}
+              <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+                <a
+                  href={GOOGLE_AUTH_AUDIENCE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>لابردنی یەکجاری ئەم شاشەیە (Publish App لە Google Cloud)</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setBypassHub(true)}
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 underline"
+                >
+                  چوونە ناو ژوورە ئامادەکان
+                </button>
+              </div>
+            </div>
 
-            {authError && !isSignedIn && (
+            {authError && (
               <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-slate-800 dark:text-slate-200 flex items-start justify-between gap-3">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -326,7 +387,6 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
 
           {/* Step 2: Two Ways to Connect Google Chat */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Option A: Google Workspace Chat API (OAuth) */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col justify-between gap-4">
               <div className="space-y-2.5">
                 <div className="flex items-center gap-2 text-blue-700 dark:text-blue-400">
@@ -337,62 +397,17 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                   خوێندنەوە و ناردن لە Workspace Chat
                 </h3>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  بۆ بینینی هەموو سپەیس و نامەکانی Google Chat و وەڵامدانەوە بە ڕەزامەندیت (تایبەت بە هەژمارەکانی Google Workspace Business/Enterprise).
+                  تایبەت بە هەژمارەکانی Google Workspace Business/Enterprise. بۆ هەژماری کەسیی Gmail دەتوانیت ڕێگای دووەم (Webhook) یان ژووری ئامادە بەکاربهێنیت.
                 </p>
-
-                {isPersonalGmail && (
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                    ئیمەیڵەکەت (<span dir="ltr" className="font-mono">{user?.email}</span>) هەژماری کەسیی Gmailـە؛ گۆگڵ APIـی Chat تەنها بۆ هەژماری Workspace کارا دەکات، یان دەتوانیت ڕێگای دووەم (Webhook) بەکاربهێنیت.
-                  </div>
-                )}
               </div>
 
-              <div className="space-y-2.5">
-                <GoogleSignInButton
-                  onClick={() => void onConnectGoogleChat()}
-                  loading={isConnectingChat}
-                  label="بەستنەوەی Google Workspace Chat"
-                />
-
-                {authError && (
-                  <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-slate-800 dark:text-slate-200 space-y-2">
-                    <div className="flex items-start gap-2">
-                      <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-                      <div className="space-y-1">
-                        <p className="leading-relaxed font-medium">{authError.message}</p>
-                        {authError.kind === 'access_denied' && (
-                          <div className="pt-1 space-y-1.5">
-                            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                              چارەسەر: لە Google Cloud Console ئەم ئیمەیڵە لە بەشی <strong>Audience / Test users</strong> زیاد بکە یان ڕێگای دووەم (Webhook) لە تەنیشتی بەکاربهێنە بێ هیچ بەربەستێک.
-                            </p>
-                            <div className="flex flex-wrap gap-2">
-                              <a
-                                href={GOOGLE_OAUTH_CONSENT_URL}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>زیادکردنی Test User لە Cloud Console</span>
-                              </a>
-                              <button
-                                type="button"
-                                onClick={onClearAuthError}
-                                className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                              >
-                                داخستن
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
+              <GoogleSignInButton
+                onClick={() => void onConnectGoogleChat()}
+                loading={isConnectingChat}
+                label="بەستنەوەی Google Workspace Chat"
+              />
             </div>
 
-            {/* Option B: Google Chat Incoming Webhook (Zero OAuth Verification Block) */}
             <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/50 bg-blue-50/40 dark:bg-blue-950/20 p-5 flex flex-col justify-between gap-4">
               <div className="space-y-2.5">
                 <div className="flex items-center gap-2 text-blue-700 dark:text-blue-400">
@@ -403,7 +418,7 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                   پەیوەندی خێرا بە Webhookـی Google Chat
                 </h3>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  لینکی Incoming Webhookـی هەر سپەیسێکی Google Chat لێرە دابنێ تا ڕاستەوخۆ هەواڵ، پوختەی AI و نامە بنێریت بێ پێویستی بە پشکنینی OAuthـی گۆگڵ.
+                  لینکی Incoming Webhookـی هەر سپەیسێکی Google Chat لێرە دابنێ تا ڕاستەوخۆ هەواڵ، پوختەی AI و نامە بنێریت.
                 </p>
               </div>
 
@@ -458,15 +473,20 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
             />
           ) : (
             <div className="w-8 h-8 rounded-full bg-blue-700 text-white text-xs font-bold flex items-center justify-center shrink-0">
-              {(user?.displayName || user?.email || 'G')[0]?.toUpperCase()}
+              {(user?.displayName || user?.email || 'S')[0]?.toUpperCase()}
             </div>
           )}
           <div className="min-w-0">
-            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {user?.displayName || 'پەیوەندی Google Chat'}
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {user?.displayName || 'ژوورەکانی گفتوگۆی سەعد'}
+              </span>
+              {isSignedIn && (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              )}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate font-mono">
-              {user?.email || 'Webhook Bridge'}
+              {user?.email || 'ژووری سەعد و Webhook'}
             </div>
           </div>
         </div>
@@ -481,7 +501,17 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
             />
           )}
 
-          {!hasChatToken && (
+          <a
+            href={GOOGLE_CHAT_WEB_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span>کردنەوەی Google Chat</span>
+          </a>
+
+          {!hasChatToken && !isPersonalGmail && (
             <button
               type="button"
               onClick={() => void onConnectGoogleChat()}
@@ -493,7 +523,7 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
             </button>
           )}
 
-          {hasChatToken && (
+          {hasChatToken && !isTurnedOffErr && (
             <button
               type="button"
               onClick={() => void onRefreshSpaces()}
@@ -520,9 +550,36 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
         </div>
       </div>
 
-      {/* Auth / Google Chat API Error Banner */}
-      {(authError || chatError) && (
-        <div className="shrink-0 mx-4 sm:mx-6 mt-4 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-2.5">
+      {/* Gentle Dismissible Tip for Consumer @gmail.com Accounts (Never a Red/Raw English Error) */}
+      {isTurnedOffErr && (
+        <div className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-xl border border-blue-200/80 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/25 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="font-medium">
+              هەژماری کەسیی Gmail سپەیسەکانی Workspace API ناهێنێت؛ ژوورەکانی سەعد و Webhook لێرە بێ کێشە کاردەکەن.
+            </span>
+            <a
+              href={GMAIL_CHAT_SETTINGS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+            >
+              <ExternalLink className="w-3 h-3" />
+              <span>ڕێکخستنی Chat لە Gmail</span>
+            </a>
+          </div>
+          <button
+            type="button"
+            onClick={onDismissChatTurnedOffNotice}
+            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-100 shrink-0"
+          >
+            داخستن
+          </button>
+        </div>
+      )}
+
+      {/* Actionable Auth / Non-Turned-Off Chat API Notice */}
+      {(authError || visibleChatError) && (
+        <div className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-2.5">
           <div className="flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1.5 text-xs sm:text-sm text-slate-800 dark:text-slate-100">
@@ -534,13 +591,8 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                     : 'ئاگاداری لە پەیوەندی Google Chat'}
               </div>
               <p className="text-xs text-slate-700 dark:text-slate-300 break-words">
-                {authError ? authError.message : chatError?.message}
+                {authError ? authError.message : visibleChatError?.message}
               </p>
-              {isNotConfiguredError && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  بۆ کارپێکردنی ڕاستەوخۆی Google Chat، تەنها جارێک ناوی ئەپ، وێنۆچکە و وەسف لە پەڕەی Google Chat API Configuration دابنێ، یان سپەیسی Webhook لە تەنیشتی بەکاربهێنە.
-                </p>
-              )}
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <a
                   href={
@@ -574,11 +626,10 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
         </div>
       )}
 
-      {/* Split Workspace: Spaces + Webhooks Sidebar & Active Feed */}
+      {/* Split Workspace: Rooms, Workspace Spaces & Webhooks Sidebar + Active Feed */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Spaces & Webhooks Sidebar */}
-        <aside className="w-full md:w-72 shrink-0 border-b md:border-b-0 md:border-l border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-col max-h-64 md:max-h-none">
-          {hasChatToken && (
+        <aside className="w-full md:w-72 shrink-0 border-b md:border-b-0 md:border-l border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-col max-h-60 md:max-h-none">
+          {hasChatToken && spaces.length > 0 && (
             <div className="p-3 border-b border-slate-200 dark:border-slate-800">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -595,8 +646,8 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
           )}
 
           <div className="flex-1 overflow-y-auto p-2 space-y-3">
-            {/* Workspace OAuth Spaces */}
-            {hasChatToken && (
+            {/* Workspace OAuth Spaces (Only shown when Workspace API actually returns spaces or is loading) */}
+            {hasChatToken && !isTurnedOffErr && (isLoadingSpaces || spaces.length > 0) && (
               <div className="space-y-1">
                 <div className="px-2 py-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                   سپەیسەکانی Workspace
@@ -606,14 +657,10 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>بارکردنی سپەیسەکان…</span>
                   </div>
-                ) : filteredSpaces.length === 0 ? (
-                  <div className="p-3 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    هیچ سپەیسێکی Workspace نەدۆزرایەوە.
-                  </div>
                 ) : (
                   filteredSpaces.map((space) => {
                     const isSelected =
-                      !isUsingWebhook && space.name === selectedSpace;
+                      isUsingWorkspace && space.name === selectedSpace;
                     return (
                       <button
                         key={space.name}
@@ -646,6 +693,94 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                 )}
               </div>
             )}
+
+            {/* Built-in Ready-to-Use AI Chat Rooms */}
+            <div className="space-y-1">
+              <div className="px-2 py-1 flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <span>ژوورەکانی سەعد</span>
+                <button
+                  type="button"
+                  onClick={() => setLocalFormOpen((v) => !v)}
+                  className="text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>ژووری نوێ</span>
+                </button>
+              </div>
+
+              {localFormOpen && (
+                <form
+                  onSubmit={handleCreateRoom}
+                  className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2"
+                >
+                  <input
+                    type="text"
+                    dir="auto"
+                    value={localRoomName}
+                    onChange={(e) => setLocalRoomName(e.target.value)}
+                    placeholder="ناوی ژوور (بۆ نموونە: تێبینیەکان)"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
+                  >
+                    دروستکردن
+                  </button>
+                </form>
+              )}
+
+              {localSpaces.map((room) => {
+                const isSelected =
+                  isUsingLocal && room.id === activeLocalSpace?.id;
+                return (
+                  <div
+                    key={room.id}
+                    className={`group flex items-center gap-1 rounded-xl transition-colors ${
+                      isSelected
+                        ? 'bg-blue-700 text-white dark:bg-blue-600'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectLocalSpace(room.id)}
+                      className="flex-1 min-w-0 text-right px-3 py-2 flex items-center gap-2"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold truncate">
+                          {room.name}
+                        </div>
+                        <div
+                          className={`text-[10px] truncate ${
+                            isSelected
+                              ? 'text-blue-100'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {room.messages.length} نامە
+                        </div>
+                      </div>
+                    </button>
+                    {localSpaces.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteLocalSpace(room.id)}
+                        aria-label={`سڕینەوەی ${room.name}`}
+                        className={`p-1.5 ml-1 rounded-lg transition-opacity ${
+                          isSelected
+                            ? 'text-blue-100 hover:text-white'
+                            : 'text-slate-400 hover:text-red-600'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
             {/* Webhook Spaces */}
             <div className="space-y-1">
@@ -751,7 +886,7 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
               <MessageSquare className="w-8 h-8 text-slate-400" />
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                سپەیسێکی Google Chat یان Webhook هەڵبژێرە بۆ کارکردن لەگەڵ AI.
+                ژوورێکی گفتوگۆ یان Webhook هەڵبژێرە بۆ کارکردن لەگەڵ AI.
               </p>
             </div>
           ) : (
@@ -765,6 +900,10 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                   {isUsingWebhook ? (
                     <span className="text-[11px] font-mono text-blue-700 dark:text-blue-400">
                       Webhook
+                    </span>
+                  ) : isUsingLocal ? (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ژووری ئامادە
                     </span>
                   ) : (
                     <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-1 font-mono tabular-nums">
@@ -794,7 +933,7 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                     <span>بەراورد بە گەڕانی گۆگڵ</span>
                   </button>
 
-                  {!isUsingWebhook && (
+                  {isUsingWorkspace && (
                     <button
                       type="button"
                       onClick={() => void onRefreshMessages()}
@@ -875,7 +1014,7 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
 
               {/* Messages List */}
               <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-3">
-                {!isUsingWebhook && isLoadingMessages ? (
+                {isUsingWorkspace && isLoadingMessages ? (
                   <div className="space-y-3">
                     {[1, 2, 3].map((i) => (
                       <div
@@ -892,13 +1031,15 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                     <p>
                       {isUsingWebhook
                         ? 'ئامادەیە بۆ ناردن بۆ ئەم سپەیسەی Google Chat لە ڕێگەی Webhook.'
-                        : 'هێشتا هیچ نامەیەک لەم سپەیسەدا نییە.'}
+                        : isUsingLocal
+                          ? 'ئەم ژوورە ئامادەیە بۆ پاشەکەوتکردنی نامە، ڕەشنووس و شیکردنەوە بە AI.'
+                          : 'هێشتا هیچ نامەیەک لەم سپەیسەدا نییە.'}
                     </p>
-                    {isUsingWebhook && (
-                      <p className="text-xs text-slate-400 dark:text-slate-500">
-                        دەتوانیت خوارەوە نامە بنووسیت یان بە AI داڕشتن بکەیت و بە ڕەزامەندیت بینێریت.
-                      </p>
-                    )}
+                    <p className="text-xs text-slate-400 dark:text-slate-500">
+                      {isUsingWebhook
+                        ? 'دەتوانیت خوارەوە نامە بنووسیت یان بە AI داڕشتن بکەیت و بە ڕەزامەندیت بینێریت.'
+                        : 'لە خوارەوە بنووسە یان کلیک لە «داڕشتن بە AI» بکە.'}
+                    </p>
                   </div>
                 ) : (
                   displayedMessages.map((msg) => (
@@ -932,12 +1073,17 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                 )}
               </div>
 
-              {/* Composer (Always opens Confirmation Dialog before sending) */}
+              {/* Composer */}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!composerText.trim()) return;
-                  onRequestSendMessage(activeTargetId, composerText.trim());
+                  const text = composerText.trim();
+                  if (!text) return;
+                  if (isUsingLocal && activeLocalSpace) {
+                    onSendLocalMessage(activeLocalSpace.id, text);
+                  } else {
+                    onRequestSendMessage(activeTargetId, text);
+                  }
                   setComposerText('');
                 }}
                 className="shrink-0 p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/80 flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
@@ -947,7 +1093,11 @@ export const GoogleChatPanel: React.FC<GoogleChatPanelProps> = ({
                   dir="auto"
                   value={composerText}
                   onChange={(e) => setComposerText(e.target.value)}
-                  placeholder="نامەیەک بنووسە بۆ Google Chat (یان داواکاری بۆ داڕشتن بە AI)…"
+                  placeholder={
+                    isUsingLocal
+                      ? 'نامە یان ڕەشنووس لێرە بنووسە (یان داواکاری بۆ AI)…'
+                      : 'نامەیەک بنووسە بۆ Google Chat (یان داواکاری بۆ داڕشتن بە AI)…'
+                  }
                   className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
                 <div className="flex items-center gap-2 shrink-0">

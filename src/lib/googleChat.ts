@@ -7,6 +7,7 @@ import type {
 export class GoogleChatApiError extends Error {
   status: number;
   isChatAppNotConfigured: boolean;
+  isChatTurnedOff: boolean;
   isUnauthorized: boolean;
   isForbidden: boolean;
 
@@ -19,6 +20,10 @@ export class GoogleChatApiError extends Error {
       status === 404 &&
       (lower.includes('google chat app not found') ||
         lower.includes('configure the app'));
+    this.isChatTurnedOff =
+      lower.includes('google chat is turned off') ||
+      lower.includes('turn on google chat') ||
+      lower.includes('chat is disabled');
     this.isUnauthorized = status === 401;
     this.isForbidden = status === 403;
   }

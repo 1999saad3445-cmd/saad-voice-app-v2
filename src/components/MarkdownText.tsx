@@ -11,7 +11,6 @@ function isSafeHttpUrl(raw: string): boolean {
 }
 
 function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
-  // Tokenize inline code (`...`), bold (**...**), markdown links ([label](url)), and bare https:// URLs
   const tokenRegex =
     /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+)/g;
 
@@ -130,12 +129,37 @@ const CodeBlock: React.FC<{ code: string; lang: string }> = ({ code, lang }) => 
           )}
         </button>
       </div>
-      <pre className="p-3.5 overflow-x-auto text-xs font-mono leading-relaxed">
+      <pre className="p-3.5 overflow-x-auto text-xs font-mono leading-relaxed whitespace-pre-wrap break-words">
         <code>{code}</code>
       </pre>
     </div>
   );
 };
+
+function splitTableRow(row: string): string[] {
+  const trimmed = row.trim();
+  const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  return stripped.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparatorRow(row: string): boolean {
+  const trimmed = row.trim();
+  if (!trimmed.includes('|')) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function isSpecialLineStart(line: string): boolean {
+  return (
+    line.trim() === '' ||
+    line.trimStart().startsWith('```') ||
+    /^(#{1,4})\s+/.test(line) ||
+    /^\s*[-*•]\s+/.test(line) ||
+    /^\s*\d+[.)]\s+/.test(line) ||
+    /^\s*>\s?/.test(line) ||
+    /^\s*([-*_]){3,}\s*$/.test(line)
+  );
+}
 
 export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = '' }) => {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -165,8 +189,77 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = ''
       continue;
     }
 
-    // Headings
-    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    // Horizontal rule
+    if (/^\s*([-*_]){3,}\s*$/.test(line)) {
+      blocks.push(
+        <hr
+          key={`hr-${i}`}
+          className="my-4 border-t border-slate-200 dark:border-slate-800"
+        />
+      );
+      i++;
+      continue;
+    }
+
+    // Markdown Table (header + separator + body rows)
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      isTableSeparatorRow(lines[i + 1])
+    ) {
+      const headers = splitTableRow(line);
+      const startIdx = i;
+      i += 2; // skip header and separator
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      blocks.push(
+        <div
+          key={`tbl-${startIdx}`}
+          className="my-3 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+        >
+          <table className="w-full text-xs sm:text-sm border-collapse text-start">
+            <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800">
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th
+                    key={`th-${startIdx}-${hIdx}`}
+                    dir="auto"
+                    className="px-3.5 py-2.5 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap"
+                  >
+                    {renderInline(h, `th-${startIdx}-${hIdx}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+              {rows.map((r, rIdx) => (
+                <tr
+                  key={`tr-${startIdx}-${rIdx}`}
+                  className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                >
+                  {headers.map((_, cIdx) => (
+                    <td
+                      key={`td-${startIdx}-${rIdx}-${cIdx}`}
+                      dir="auto"
+                      className="px-3.5 py-2.5 text-slate-700 dark:text-slate-200 align-top tabular-nums"
+                    >
+                      {renderInline(r[cIdx] ?? '', `td-${startIdx}-${rIdx}-${cIdx}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Headings (h1 - h4)
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const content = headingMatch[2];
@@ -179,13 +272,40 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = ''
               ? 'text-lg sm:text-xl mt-4 mb-1.5'
               : level === 2
                 ? 'text-base sm:text-lg mt-3.5 mb-1'
-                : 'text-sm sm:text-base mt-3 mb-1'
+                : level === 3
+                  ? 'text-sm sm:text-base mt-3 mb-1'
+                  : 'text-sm mt-2.5 mb-0.5'
           }`}
         >
           {renderInline(content, `h-${i}`)}
         </div>
       );
       i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      const startIdx = i;
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push(
+        <blockquote
+          key={`bq-${startIdx}`}
+          dir="auto"
+          className="my-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 px-4 py-3 text-slate-700 dark:text-slate-200 leading-relaxed"
+        >
+          {quoteLines.map((qLine, qIdx) => (
+            <React.Fragment key={`ql-${startIdx}-${qIdx}`}>
+              {qIdx > 0 && <br />}
+              {renderInline(qLine, `bq-${startIdx}-${qIdx}`)}
+            </React.Fragment>
+          ))}
+        </blockquote>
+      );
       continue;
     }
 
@@ -198,7 +318,10 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = ''
         i++;
       }
       blocks.push(
-        <ul key={`ul-${startIdx}`} className="my-2 space-y-1.5 ps-5 list-disc marker:text-blue-600 dark:marker:text-blue-400">
+        <ul
+          key={`ul-${startIdx}`}
+          className="my-2 space-y-1.5 ps-5 list-disc marker:text-blue-600 dark:marker:text-blue-400"
+        >
           {listItems.map((item, idx) => (
             <li key={`li-${startIdx}-${idx}`} dir="auto" className="leading-relaxed">
               {renderInline(item, `ul-${startIdx}-${idx}`)}
@@ -218,7 +341,10 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = ''
         i++;
       }
       blocks.push(
-        <ol key={`ol-${startIdx}`} className="my-2 space-y-1.5 ps-5 list-decimal marker:font-semibold marker:text-blue-600 dark:marker:text-blue-400">
+        <ol
+          key={`ol-${startIdx}`}
+          className="my-2 space-y-1.5 ps-5 list-decimal marker:font-semibold marker:text-blue-600 dark:marker:text-blue-400"
+        >
           {listItems.map((item, idx) => (
             <li key={`oli-${startIdx}-${idx}`} dir="auto" className="leading-relaxed">
               {renderInline(item, `ol-${startIdx}-${idx}`)}
@@ -229,16 +355,17 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = ''
       continue;
     }
 
-    // Paragraph (group consecutive plain lines)
+    // Paragraph (group consecutive plain lines, stopping before tables/special blocks)
     const paraLines: string[] = [];
     const startIdx = i;
     while (
       i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].trimStart().startsWith('```') &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+[.)]\s+/.test(lines[i])
+      !isSpecialLineStart(lines[i]) &&
+      !(
+        lines[i].includes('|') &&
+        i + 1 < lines.length &&
+        isTableSeparatorRow(lines[i + 1])
+      )
     ) {
       paraLines.push(lines[i]);
       i++;

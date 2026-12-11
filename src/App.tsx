@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   Check,
   Copy,
+  Download,
   ExternalLink,
+  FileText,
   Globe,
+  ImagePlus,
   Link2,
+  Loader2,
   MessageSquare,
   MessageSquareShare,
   Mic,
   Moon,
+  Paperclip,
   Plus,
+  Printer,
   Radio,
   RotateCcw,
   Send,
@@ -43,16 +50,21 @@ import { LivePulsePanel } from './components/LivePulsePanel';
 import { GoogleChatPanel } from './components/GoogleChatPanel';
 import { ChatConfirmModal } from './components/ChatConfirmModal';
 import { MarkdownText } from './components/MarkdownText';
+import { GeneratedVisualCard } from './components/GeneratedVisualCard';
 import type {
   ChatThread,
+  GeneratedImage,
+  GeneratedVisual,
   GoogleChatMember,
   GoogleChatMessage,
   GoogleChatSpace,
   GoogleChatWebhook,
   GroundingSource,
+  IntelAttachment,
   IntelDepth,
   IntelMessage,
   LanguageFocus,
+  LocalChatSpace,
   SavedPrefs,
   VoiceOption,
   WorkspaceTab,
@@ -66,18 +78,41 @@ const VOICES: Array<{ id: VoiceOption; label: string; hint: string }> = [
   { id: 'Fenrir', label: 'Fenrir', hint: 'بەهێز و ئاشکرا' },
 ];
 
-const QUICK_PROMPTS: Array<{ title: string; prompt: string }> = [
+const QUICK_PROMPTS: Array<{
+  title: string;
+  prompt: string;
+  action?: 'upload';
+}> = [
   {
-    title: 'هەواڵە بەپەلەکانی ئەمڕۆ',
-    prompt: 'ئەمڕۆ چی گۆڕانکاری و هەواڵێکی بەپەلە لە جیهان و کوردستاندا ڕوویداوە؟',
+    title: 'توێژینەوە و بەراوردکاری',
+    prompt:
+      'جیاوازی نێوان Next.js و Vite + React چییە بۆ پڕۆژەیەکی ٢٠٢٦؟ خاڵە بەهێز و لاوازەکان بە خشتە و دەرەنجامی کردەیی ڕوون بکەرەوە.',
   },
   {
-    title: 'ترێندی سۆشیاڵ میدیا و AI',
-    prompt: 'لە سۆشیاڵ میدیا و X ئەمڕۆ باسی چ ترێندێکی نوێی AI و تەکنەلۆژیا دەکرێت؟',
+    title: 'شیکردنەوەی PDF و وێنە',
+    prompt:
+      'ئەم فایل یان وێنە هاوپێچکراوە بخوێنەرەوە، زانیارییە ڕاستەوخۆکان لە شیکاریی دەرەکی جیا بکەرەوە و خاڵە گرنگەکان پوخت بکە.',
+    action: 'upload',
   },
   {
-    title: 'نرخی زێڕ، نەوت و دراو',
-    prompt: 'دوایین نرخ و گۆڕانکاری بازاڕی زێڕ، نەوت و بیتکۆین بە ڕاستەوخۆ چەندە؟',
+    title: 'ڕاپۆرت و پلانی ئامادەی PDF',
+    prompt:
+      'ڕاپۆرتێکی ڕێکخراو و ئامادە بۆ چاپ/PDF بنووسە لەسەر پلانی ٣٠ ڕۆژەی فێربوونی AI بە خشتەی کات و لیستی پشکنین.',
+  },
+  {
+    title: 'سمینار و سلاید-بە-سلاید',
+    prompt:
+      'سمینارێکی ٧ سلایدی دروست بکە لەسەر «داهاتووی زیرەکی دەستکرد لە خوێندن» لەگەڵ ئامانج، خشتە، تێبینی وتەبێژ و پێشنیاری وێنە.',
+  },
+  {
+    title: 'پڕۆمپتی وێنە و هێڵکاری',
+    prompt:
+      'هێڵکارییەکی پاک (Diagram) بکێشە کە چۆنیەتی کارکردنی RAG و گەڕانی زانیاری ڕوون بکاتەوە، و پڕۆمپتێکی وردی وێنەشی بۆ دابنێ.',
+  },
+  {
+    title: 'کۆد، دیباگ و تەکنیکی',
+    prompt:
+      'کۆدێکی پاک و تەندروستی TypeScript بنووسە بۆ Retry بە Exponential Backoff لەگەڵ ڕوونکردنەوەی هەنگاوەکانی تاقیکردنەوە.',
   },
 ];
 
@@ -86,8 +121,20 @@ const STORAGE_LEGACY_MESSAGES_KEY = 'saad_intel_messages_v2';
 const STORAGE_THEME_KEY = 'saad_theme_v1';
 const STORAGE_PREFS_KEY = 'saad_prefs_v3';
 const STORAGE_WEBHOOKS_KEY = 'saad_gchat_webhooks_v1';
+const STORAGE_LOCAL_CHAT_SPACES_KEY = 'saad_local_chat_spaces_v1';
 
 const DEFAULT_WATCHLIST = ['Kurdistan Tech', 'AI 2026', 'Bitcoin'];
+
+function createDefaultLocalSpaces(): LocalChatSpace[] {
+  return [
+    {
+      id: 'local-main',
+      name: 'ژووری سەرەکی · سەعد',
+      createdAt: Date.now(),
+      messages: [],
+    },
+  ];
+}
 
 function createEmptyThread(): ChatThread {
   const now = Date.now();
@@ -219,6 +266,9 @@ export default function App() {
   const [inputText, setInputText] = useState('');
   const [urlInputOpen, setUrlInputOpen] = useState(false);
   const [urlInputText, setUrlInputText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<IntelAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [includeChatContext, setIncludeChatContext] = useState(false);
   const [useLiveSearch, setUseLiveSearch] = useState(true);
   const [isSearching, setIsSearching] = useState(false);
@@ -234,6 +284,7 @@ export default function App() {
   // Navigation & UI State
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [printingMessageId, setPrintingMessageId] = useState<string | null>(null);
 
   // Google Auth & Google Chat State
   const {
@@ -258,6 +309,7 @@ export default function App() {
   const [isLoadingSpaces, setIsLoadingSpaces] = useState(false);
   const [isLoadingChatMessages, setIsLoadingChatMessages] = useState(false);
   const [chatError, setChatError] = useState<GoogleChatApiError | Error | null>(null);
+  const [chatTurnedOffNotice, setChatTurnedOffNotice] = useState(false);
 
   const [webhooks, setWebhooks] = useState<GoogleChatWebhook[]>(() => {
     try {
@@ -277,6 +329,22 @@ export default function App() {
   const [webhookMessages, setWebhookMessages] = useState<
     Record<string, GoogleChatMessage[]>
   >({});
+
+  const [localChatSpaces, setLocalChatSpaces] = useState<LocalChatSpace[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_LOCAL_CHAT_SPACES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as LocalChatSpace[];
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return createDefaultLocalSpaces();
+  });
+  const [selectedLocalSpaceId, setSelectedLocalSpaceId] = useState<string>(
+    () => localChatSpaces[0]?.id || 'local-main'
+  );
 
   // Confirmation Modal State for Google Chat Writes
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
@@ -298,11 +366,18 @@ export default function App() {
   const ringRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const curUserMsgIdRef = useRef<string | null>(null);
   const curBotMsgIdRef = useRef<string | null>(null);
   const prefsRef = useRef(prefs);
   const activeThreadIdRef = useRef(activeThreadId);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const manualStopRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const wsPingTimerRef = useRef<number | null>(null);
+  const connectSessionRef = useRef<((withMic: boolean) => Promise<boolean>) | null>(null);
 
   useEffect(() => {
     activeThreadIdRef.current = activeThread?.id || activeThreadId;
@@ -335,12 +410,23 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Persist ALL unlimited threads & messages cleanly without artificial truncation
+  // Persist unlimited threads & messages cleanly (omit large binary attachment payloads from localStorage)
   useEffect(() => {
     try {
       const serializable = threads.map((t) => ({
         ...t,
-        messages: t.messages.map((m) => ({ ...m, isStreaming: false })),
+        messages: t.messages.map((m) => ({
+          ...m,
+          isStreaming: false,
+          generatedImages: undefined,
+          attachments: m.attachments?.map((att) => ({
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            size: att.size,
+            kind: att.kind,
+          })),
+        })),
       }));
       localStorage.setItem(STORAGE_THREADS_KEY, JSON.stringify(serializable));
     } catch {
@@ -448,6 +534,7 @@ export default function App() {
       if (!token) return;
       setIsLoadingSpaces(true);
       setChatError(null);
+      setChatTurnedOffNotice(false);
       try {
         const list = await fetchChatSpaces(token);
         setChatSpaces(list);
@@ -457,6 +544,13 @@ export default function App() {
       } catch (err: unknown) {
         if (err instanceof GoogleChatApiError && err.isUnauthorized) {
           invalidateToken();
+        }
+        if (err instanceof GoogleChatApiError && err.isChatTurnedOff) {
+          setChatSpaces([]);
+          setSelectedSpace('');
+          setChatTurnedOffNotice(true);
+          setChatError(null);
+          return;
         }
         setChatError(
           err instanceof Error
@@ -486,6 +580,11 @@ export default function App() {
         if (err instanceof GoogleChatApiError && err.isUnauthorized) {
           invalidateToken();
         }
+        if (err instanceof GoogleChatApiError && err.isChatTurnedOff) {
+          setChatTurnedOffNotice(true);
+          setChatError(null);
+          return;
+        }
         setChatError(
           err instanceof Error
             ? err
@@ -506,6 +605,7 @@ export default function App() {
       setChatMessages([]);
       setChatMembers([]);
       setSelectedSpace('');
+      setChatTurnedOffNotice(false);
     }
   }, [accessToken, loadSpaces]);
 
@@ -523,6 +623,17 @@ export default function App() {
     }
   }, [webhooks]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_LOCAL_CHAT_SPACES_KEY,
+        JSON.stringify(localChatSpaces)
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [localChatSpaces]);
+
   const handleAddWebhook = useCallback((name: string, url: string) => {
     const newItem: GoogleChatWebhook = {
       id: `wh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -533,6 +644,7 @@ export default function App() {
     setWebhooks((prev) => [newItem, ...prev]);
     setSelectedWebhookId(newItem.id);
     setSelectedSpace('');
+    setSelectedLocalSpaceId('');
   }, []);
 
   const handleRemoveWebhook = useCallback(
@@ -551,12 +663,68 @@ export default function App() {
   const handleSelectSpace = useCallback((spaceName: string) => {
     setSelectedSpace(spaceName);
     setSelectedWebhookId('');
+    setSelectedLocalSpaceId('');
   }, []);
 
   const handleSelectWebhook = useCallback((webhookId: string) => {
     setSelectedWebhookId(webhookId);
     setSelectedSpace('');
+    setSelectedLocalSpaceId('');
   }, []);
+
+  const handleSelectLocalSpace = useCallback((localId: string) => {
+    setSelectedLocalSpaceId(localId);
+    setSelectedSpace('');
+    setSelectedWebhookId('');
+  }, []);
+
+  const handleCreateLocalSpace = useCallback((name: string) => {
+    const newRoom: LocalChatSpace = {
+      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      createdAt: Date.now(),
+      messages: [],
+    };
+    setLocalChatSpaces((prev) => [newRoom, ...prev]);
+    setSelectedLocalSpaceId(newRoom.id);
+    setSelectedSpace('');
+    setSelectedWebhookId('');
+  }, []);
+
+  const handleDeleteLocalSpace = useCallback(
+    (localId: string) => {
+      setLocalChatSpaces((prev) => {
+        const filtered = prev.filter((r) => r.id !== localId);
+        const next = filtered.length > 0 ? filtered : createDefaultLocalSpaces();
+        if (localId === selectedLocalSpaceId) {
+          setSelectedLocalSpaceId(next[0]?.id || '');
+        }
+        return next;
+      });
+    },
+    [selectedLocalSpaceId]
+  );
+
+  const handleSendLocalMessage = useCallback(
+    (localId: string, text: string) => {
+      const entry: GoogleChatMessage = {
+        name: `local-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: {
+          displayName: user?.displayName || user?.email || 'Saad',
+        },
+        createTime: new Date().toISOString(),
+        text,
+      };
+      setLocalChatSpaces((prev) =>
+        prev.map((room) =>
+          room.id === localId
+            ? { ...room, messages: [...room.messages, entry] }
+            : room
+        )
+      );
+    },
+    [user]
+  );
 
   const handleOpenChatShareModal = (text: string, targetOverride?: string) => {
     setConfirmModalText(text);
@@ -570,7 +738,9 @@ export default function App() {
             ? chatSpaces[0].name
             : webhooks[0]
               ? `webhook:${webhooks[0].id}`
-              : '');
+              : localChatSpaces[0]
+                ? `local:${selectedLocalSpaceId || localChatSpaces[0].id}`
+                : '');
     setConfirmTargetSpace(defaultTarget);
     setConfirmModalOpen(true);
   };
@@ -579,6 +749,12 @@ export default function App() {
     targetId: string,
     finalText: string
   ) => {
+    if (targetId.startsWith('local:')) {
+      const localId = targetId.slice('local:'.length);
+      handleSendLocalMessage(localId, finalText);
+      return;
+    }
+
     if (targetId.startsWith('webhook:')) {
       const whId = targetId.slice('webhook:'.length);
       const wh = webhooks.find((w) => w.id === whId);
@@ -662,6 +838,18 @@ export default function App() {
 
   const stopLive = useCallback(
     (fromClose = false) => {
+      if (!fromClose) {
+        manualStopRef.current = true;
+      }
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsPingTimerRef.current !== null) {
+        window.clearInterval(wsPingTimerRef.current);
+        wsPingTimerRef.current = null;
+      }
+      reconnectAttemptRef.current = 0;
       readyRef.current = false;
       connectingRef.current = false;
       setIsModelThinking(false);
@@ -718,6 +906,11 @@ export default function App() {
         return Promise.resolve(true);
       }
 
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+
       connectingRef.current = true;
       setConnectionState('connecting');
       setStatusText('پەیوەندی دەنگی دەبەسترێت…');
@@ -737,6 +930,19 @@ export default function App() {
         };
 
         ws.onopen = () => {
+          if (wsPingTimerRef.current !== null) {
+            window.clearInterval(wsPingTimerRef.current);
+          }
+          wsPingTimerRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'ping' }));
+              } catch {
+                // ignore
+              }
+            }
+          }, 25_000);
+
           const currentPrefs = prefsRef.current;
           ws.send(
             JSON.stringify({
@@ -762,10 +968,23 @@ export default function App() {
             return;
           }
 
+          if (payload.type === 'pong') {
+            return;
+          }
+
+          if (payload.type === 'reconnecting') {
+            readyRef.current = false;
+            setConnectionState('connecting');
+            setStatusText('پەیوەندی دەنگی نوێ دەکرێتەوە…');
+            return;
+          }
+
           if (payload.type === 'ready') {
+            reconnectAttemptRef.current = 0;
             readyRef.current = true;
             connectingRef.current = false;
-            if (withMic) {
+            const micActive = withMic || Boolean(micStreamRef.current);
+            if (micActive) {
               setConnectionState('live');
               setStatusText('ڕاستەوخۆ گوێم لێتە… قسە بکە');
             } else {
@@ -814,12 +1033,22 @@ export default function App() {
               'err',
               payload.message || 'هەڵەیەک لە پەیوەندیدا ڕوویدا.'
             );
+            manualStopRef.current = true;
             stopLive(true);
             finish(false);
             return;
           }
 
           if (payload.type === 'closed') {
+            if (!manualStopRef.current && micStreamRef.current) {
+              try {
+                ws.close(4000, 'reconnecting');
+              } catch {
+                // ignore
+              }
+              finish(false);
+              return;
+            }
             stopLive(true);
             finish(false);
           }
@@ -827,22 +1056,56 @@ export default function App() {
 
         ws.onerror = () => {
           connectingRef.current = false;
+          if (!manualStopRef.current && micStreamRef.current && reconnectAttemptRef.current < 6) {
+            return;
+          }
           appendMessageToThread(
             'err',
             'پەیوەندی بە سێرڤەرەوە سەرکەوتوو نەبوو. ئینتەرنێتەکەت بپشکنە و دووبارە هەوڵبدەرەوە.'
           );
+          manualStopRef.current = true;
           stopLive(true);
           finish(false);
         };
 
         ws.onclose = (e) => {
+          if (wsPingTimerRef.current !== null) {
+            window.clearInterval(wsPingTimerRef.current);
+            wsPingTimerRef.current = null;
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          readyRef.current = false;
           connectingRef.current = false;
-          if (e.code !== 1000 && !resolved) {
+
+          if (
+            !manualStopRef.current &&
+            micStreamRef.current &&
+            e.code !== 1000 &&
+            reconnectAttemptRef.current < 6
+          ) {
+            reconnectAttemptRef.current += 1;
+            const delayMs = Math.min(500 * reconnectAttemptRef.current, 2500);
+            setConnectionState('connecting');
+            setStatusText('پەیوەندی دەنگی نوێ دەکرێتەوە…');
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (!manualStopRef.current && micStreamRef.current) {
+                void connectSessionRef.current?.(true);
+              }
+            }, delayMs);
+            finish(false);
+            return;
+          }
+
+          if (e.code !== 1000 && !resolved && !manualStopRef.current) {
             appendMessageToThread(
               'err',
               `پەیوەندی داخرا (${e.code}${e.reason ? `: ${e.reason}` : ''})`
             );
           }
+          manualStopRef.current = true;
           stopLive(true);
           finish(false);
         };
@@ -850,6 +1113,10 @@ export default function App() {
     },
     [appendDeltaToMessage, appendMessageToThread, playPcm24k, stopLive]
   );
+
+  useEffect(() => {
+    connectSessionRef.current = connectSession;
+  }, [connectSession]);
 
   const handleToggleMic = async () => {
     if (
@@ -861,6 +1128,9 @@ export default function App() {
       stopLive();
       return;
     }
+
+    manualStopRef.current = false;
+    reconnectAttemptRef.current = 0;
 
     if (!navigator.mediaDevices?.getUserMedia) {
       appendMessageToThread(
@@ -941,14 +1211,295 @@ export default function App() {
   };
 
   // ---------------------------------------------------------------------------
-  // 2026 Real-Time Google Search + Streaming Ask (Unlimited & Fast)
+  // Multimodal File & Image Attachments + Streaming Ask
   // ---------------------------------------------------------------------------
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('نەتوانرا فایلەکە بخوێنرێتەوە.'));
+      reader.readAsDataURL(file);
+    });
+
+  const handleFilesSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      setAttachmentError(null);
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const remainingSlots = Math.max(0, 4 - pendingAttachments.length);
+      if (remainingSlots === 0) {
+        setAttachmentError('لە یەک کاتدا زۆرترین ڕێژە ٤ فایل یان وێنەیە.');
+        return;
+      }
+
+      const added: IntelAttachment[] = [];
+      for (const file of files.slice(0, remainingSlots)) {
+        if (file.size > 15 * 1024 * 1024) {
+          setAttachmentError(`قەبارەی «${file.name}» لە 15MB گەورەترە.`);
+          continue;
+        }
+        const mime = (file.type || '').toLowerCase();
+        const isImage =
+          mime === 'image/png' ||
+          mime === 'image/jpeg' ||
+          mime === 'image/jpg' ||
+          mime === 'image/webp' ||
+          mime.startsWith('image/');
+        const isPdf =
+          mime === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        const isTextLike =
+          mime.startsWith('text/') ||
+          mime === 'application/json' ||
+          /\.(txt|md|csv|json|ts|tsx|js|jsx|py|html|css|xml|yaml|yml)$/i.test(
+            file.name
+          );
+
+        if (!isImage && !isPdf && !isTextLike) {
+          setAttachmentError(
+            `فۆرماتی «${file.name}» پشتگیری ناکرێت. (تەنها PNG، JPG، WEBP، PDF یان فایلی دەق)`
+          );
+          continue;
+        }
+
+        try {
+          if (isTextLike && !isPdf && !isImage) {
+            const textContent = await file.text();
+            added.push({
+              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              mimeType: mime || 'text/plain',
+              size: file.size,
+              kind: 'text',
+              textContent: textContent.slice(0, 80_000),
+            });
+          } else {
+            const dataUrl = await readFileAsDataUrl(file);
+            const commaIdx = dataUrl.indexOf(',');
+            const base64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : '';
+            if (!base64) continue;
+            added.push({
+              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              mimeType: isPdf ? 'application/pdf' : mime || 'image/png',
+              size: file.size,
+              kind: isPdf ? 'pdf' : 'image',
+              data: base64,
+              previewUrl: isImage ? dataUrl : undefined,
+            });
+          }
+        } catch {
+          setAttachmentError(`نەتوانرا فایلی «${file.name}» بخوێنرێتەوە.`);
+        }
+      }
+
+      if (added.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...added].slice(0, 4));
+      }
+    },
+    [pendingAttachments.length]
+  );
+
+  const handleRemovePendingAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
+    setAttachmentError(null);
+  }, []);
+
+  const handleDownloadGeneratedImage = (img: GeneratedImage) => {
+    const ext = img.mimeType?.includes('jpeg')
+      ? 'jpg'
+      : img.mimeType?.includes('webp')
+        ? 'webp'
+        : 'png';
+    const a = document.createElement('a');
+    a.href = img.url;
+    a.download = `saad-image-${Date.now()}.${ext}`;
+    a.click();
+  };
+
+  const handleGenerateImage = async (overridePrompt?: string) => {
+    if (isSearching) return;
+    const rawPrompt = (overridePrompt ?? inputText).trim();
+    const attachedImage = overridePrompt
+      ? undefined
+      : pendingAttachments.find((a) => a.kind === 'image' && a.data);
+
+    if (!rawPrompt && !attachedImage) {
+      setAttachmentError(
+        'تکایە وەسفی ئەو وێنەیە بنووسە کە دەتەوێت دروستی بکەیت، یان وێنەیەک هاوپێچ بکە بۆ دەستکاریکردن.'
+      );
+      composerRef.current?.focus();
+      return;
+    }
+
+    const effectivePrompt =
+      rawPrompt || 'ئەم وێنەیە بە جوانی و وردەکاریی زیاتر ڕێک بخەرەوە و باشتر بکە.';
+    const targetThreadId = activeThread?.id || activeThreadId;
+
+    if (!overridePrompt) {
+      setInputText('');
+      setPendingAttachments([]);
+      setAttachmentError(null);
+    }
+
+    appendMessageToThread(
+      'user',
+      attachedImage
+        ? rawPrompt || 'دەستکاریکردنی ئەم وێنەیە'
+        : effectivePrompt,
+      {
+        mode: 'image',
+        attachments: attachedImage ? [attachedImage] : undefined,
+      },
+      targetThreadId
+    );
+
+    const botMsgId = appendMessageToThread(
+      'bot',
+      '',
+      {
+        mode: 'image',
+        isStreaming: true,
+      },
+      targetThreadId
+    );
+
+    setIsSearching(true);
+    setStatusText(
+      attachedImage ? 'دەستکاریکردنی وێنەکە…' : 'دروستکردنی وێنە…'
+    );
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const response = await fetch('/api/generate-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          prompt: effectivePrompt,
+          image: attachedImage
+            ? {
+                name: attachedImage.name,
+                mimeType: attachedImage.mimeType,
+                data: attachedImage.data,
+              }
+            : undefined,
+        }),
+      });
+
+      const payload = (await response.json().catch(() => ({}))) as {
+        imageUrl?: string;
+        mimeType?: string;
+        images?: Array<{ url: string; mimeType?: string }>;
+        text?: string;
+        error?: string;
+        detail?: string;
+        isRateLimit?: boolean;
+        isUnavailable?: boolean;
+      };
+
+      if (!response.ok || (!payload.imageUrl && (!payload.images || payload.images.length === 0))) {
+        const errObj = new Error(
+          payload.error || 'نەتوانرا وێنەکە دروست بکرێت. تکایە دووبارە هەوڵبدەرەوە.'
+        ) as Error & {
+          detail?: string;
+          isRateLimit?: boolean;
+          isUnavailable?: boolean;
+        };
+        errObj.detail = payload.detail;
+        errObj.isRateLimit = Boolean(payload.isRateLimit || response.status === 429);
+        errObj.isUnavailable = Boolean(payload.isUnavailable || response.status === 503);
+        throw errObj;
+      }
+
+      const imgs: GeneratedImage[] =
+        payload.images && payload.images.length > 0
+          ? payload.images.map((item, idx) => ({
+              id: `gimg-${Date.now()}-${idx}`,
+              url: item.url,
+              mimeType: item.mimeType || 'image/png',
+              prompt: effectivePrompt,
+            }))
+          : [
+              {
+                id: `gimg-${Date.now()}`,
+                url: payload.imageUrl || '',
+                mimeType: payload.mimeType || 'image/png',
+                prompt: effectivePrompt,
+              },
+            ];
+
+      updateThreadMessages(targetThreadId, (prev) =>
+        prev.map((m) =>
+          m.id === botMsgId
+            ? {
+                ...m,
+                text: payload.text || 'وێنەکە بە سەرکەوتوویی ئامادە کرا.',
+                generatedImages: imgs,
+                isStreaming: false,
+              }
+            : m
+        )
+      );
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        updateThreadMessages(targetThreadId, (prev) =>
+          prev.map((m) =>
+            m.id === botMsgId
+              ? {
+                  ...m,
+                  isStreaming: false,
+                  text: m.text || 'دروستکردنی وێنەکە وەستێنرا.',
+                }
+              : m
+          )
+        );
+        return;
+      }
+      const typedErr = err as Error & {
+        detail?: string;
+        isRateLimit?: boolean;
+        isUnavailable?: boolean;
+      };
+      updateThreadMessages(targetThreadId, (prev) =>
+        prev.map((m) =>
+          m.id === botMsgId
+            ? {
+                ...m,
+                role: 'err',
+                text:
+                  typedErr.message ||
+                  'هەڵەیەک لە دروستکردنی وێنەدا ڕوویدا.',
+                errorDetail: typedErr.detail,
+                isRateLimit: Boolean(typedErr.isRateLimit),
+                isUnavailable: Boolean(typedErr.isUnavailable),
+                isStreaming: false,
+                retryQuery: attachedImage ? undefined : effectivePrompt,
+                retryAction: attachedImage ? undefined : 'image',
+              }
+            : m
+        )
+      );
+    } finally {
+      setIsSearching(false);
+      abortControllerRef.current = null;
+      setStatusText('ئامادەیە بۆ گفتوگۆی خێرا و سێرچی ڕاستەوخۆ');
+    }
+  };
+
   const sendIntelQuery = async (
     overrideText?: string,
     options?: { useSearchOverride?: boolean }
   ) => {
-    const query = (overrideText ?? inputText).trim();
-    if (!query || isSearching) return;
+    const rawQuery = (overrideText ?? inputText).trim();
+    const attachmentsToSend = overrideText ? [] : pendingAttachments;
+    if ((!rawQuery && attachmentsToSend.length === 0) || isSearching) return;
+
+    const query =
+      rawQuery ||
+      'ئەم فایل یان وێنە هاوپێچکراوە بە وردی شیکار بکە و خاڵە گرنگەکان بە کوردی سۆرانی ڕوون بکەرەوە.';
 
     const targetThreadId = activeThread?.id || activeThreadId;
     const effectiveUseSearch =
@@ -956,7 +1507,12 @@ export default function App() {
         ? options.useSearchOverride
         : useLiveSearch;
 
-    if (connectionState === 'live' && wsRef.current && readyRef.current) {
+    if (
+      connectionState === 'live' &&
+      wsRef.current &&
+      readyRef.current &&
+      attachmentsToSend.length === 0
+    ) {
       if (!overrideText) setInputText('');
       curUserMsgIdRef.current = null;
       curBotMsgIdRef.current = null;
@@ -972,14 +1528,16 @@ export default function App() {
 
     if (!overrideText) {
       setInputText('');
+      setPendingAttachments([]);
+      setAttachmentError(null);
     }
     setUrlInputText('');
     setUrlInputOpen(false);
 
-    // Send up to 24 recent turns so long unlimited chats keep sharp memory
+    // Send up to 48 recent turns so long unlimited chats keep sharp memory
     const historyForModel = messages
       .filter((m) => m.role === 'user' || m.role === 'bot')
-      .slice(-24)
+      .slice(-48)
       .map((m) => ({
         role: m.role === 'user' ? ('user' as const) : ('model' as const),
         text: m.text,
@@ -991,29 +1549,10 @@ export default function App() {
       {
         mode: 'search',
         attachedUrls: parsedUrls.length > 0 ? parsedUrls : undefined,
+        attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       },
       targetThreadId
     );
-
-    const botMsgId = appendMessageToThread(
-      'bot',
-      '',
-      {
-        mode: 'search',
-        isStreaming: true,
-      },
-      targetThreadId
-    );
-
-    setIsSearching(true);
-    setStatusText(
-      effectiveUseSearch
-        ? 'گەڕانی خێرا و ئامادەکردنی وەڵام…'
-        : 'ئامادەکردنی وەڵامی خێرا…'
-    );
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
 
     const chatContextSummary =
       includeChatContext && chatMessages.length > 0
@@ -1026,11 +1565,92 @@ export default function App() {
             .join('\n')
         : '';
 
+    const isSingleBinaryFile =
+      attachmentsToSend.length === 1 &&
+      (attachmentsToSend[0].kind === 'image' || attachmentsToSend[0].kind === 'pdf') &&
+      Boolean(attachmentsToSend[0].data) &&
+      parsedUrls.length === 0 &&
+      !chatContextSummary;
+
+    const botMsgId = appendMessageToThread(
+      'bot',
+      '',
+      {
+        mode: isSingleBinaryFile ? 'file' : 'search',
+        isStreaming: true,
+      },
+      targetThreadId
+    );
+
+    setIsSearching(true);
+    setStatusText(
+      attachmentsToSend.length > 0
+        ? 'شیکردنەوەی فایل/وێنە و ئامادەکردنی وەڵام…'
+        : effectiveUseSearch
+          ? 'گەڕانی خێرا و ئامادەکردنی وەڵام…'
+          : 'ئامادەکردنی وەڵامی خێرا…'
+    );
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     let capturedDetail: string | undefined;
     let capturedIsRateLimit = false;
     let capturedIsUnavailable = false;
 
     try {
+      if (isSingleBinaryFile) {
+        const singleFile = attachmentsToSend[0];
+        const fileRes = await fetch('/api/ask-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            question: rawQuery,
+            language: prefs.language,
+            file: {
+              name: singleFile.name,
+              mimeType: singleFile.mimeType,
+              data: singleFile.data,
+            },
+          }),
+        });
+
+        const filePayload = (await fileRes.json().catch(() => ({}))) as {
+          text?: string;
+          error?: string;
+          detail?: string;
+          isRateLimit?: boolean;
+          isUnavailable?: boolean;
+        };
+
+        if (!fileRes.ok || !filePayload.text) {
+          capturedDetail = filePayload.detail;
+          capturedIsRateLimit = Boolean(
+            filePayload.isRateLimit || fileRes.status === 429
+          );
+          capturedIsUnavailable = Boolean(
+            filePayload.isUnavailable || fileRes.status === 503
+          );
+          throw new Error(
+            filePayload.error || 'نەتوانرا فایلەکە شیکار بکرێت. تکایە دووبارە هەوڵبدەرەوە.'
+          );
+        }
+
+        updateThreadMessages(targetThreadId, (prev) =>
+          prev.map((m) =>
+            m.id === botMsgId
+              ? {
+                  ...m,
+                  text: filePayload.text || '',
+                  isStreaming: false,
+                }
+              : m
+          )
+        );
+        return;
+      }
+
       const response = await fetch('/api/intel/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1041,6 +1661,13 @@ export default function App() {
           language: prefs.language,
           depth: prefs.intelDepth,
           urls: parsedUrls,
+          attachments: attachmentsToSend.map((att) => ({
+            name: att.name,
+            mimeType: att.mimeType,
+            kind: att.kind,
+            data: att.data,
+            textContent: att.textContent,
+          })),
           chatContext: chatContextSummary,
           useSearch: effectiveUseSearch,
         }),
@@ -1082,6 +1709,11 @@ export default function App() {
 
           if (!dataStr) continue;
           const payload = JSON.parse(dataStr) as {
+            id?: string;
+            title?: string;
+            svg?: string;
+            aspectRatio?: string;
+            caption?: string;
             text?: string;
             message?: string;
             detail?: string;
@@ -1092,7 +1724,22 @@ export default function App() {
             searchQueries?: string[];
           };
 
-          if (eventType === 'delta' && payload.text) {
+          if (eventType === 'visual' && payload.svg) {
+            const newVisual: GeneratedVisual = {
+              id: payload.id || `vis-${Date.now()}`,
+              title: payload.title || 'هێڵکاری',
+              svg: payload.svg,
+              aspectRatio: payload.aspectRatio,
+              caption: payload.caption,
+            };
+            updateThreadMessages(targetThreadId, (prev) =>
+              prev.map((m) =>
+                m.id === botMsgId
+                  ? { ...m, visuals: [...(m.visuals || []), newVisual] }
+                  : m
+              )
+            );
+          } else if (eventType === 'delta' && payload.text) {
             updateThreadMessages(targetThreadId, (prev) =>
               prev.map((m) =>
                 m.id === botMsgId ? { ...m, text: m.text + payload.text } : m
@@ -1235,6 +1882,36 @@ export default function App() {
     }
   };
 
+  const handleDownloadMarkdown = (msg: IntelMessage) => {
+    const sourcesSection =
+      msg.sources && msg.sources.length > 0
+        ? `\n\n---\n### سەرچاوەکان\n${msg.sources
+            .map((s) => `- [${s.title || s.domain}](${s.url})`)
+            .join('\n')}`
+        : '';
+    const mdContent = `${msg.text}${sourcesSection}\n`;
+    const blob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `saad-report-${new Date(msg.timestamp).toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrintMessage = (id: string) => {
+    setPrintingMessageId(id);
+    window.setTimeout(() => {
+      const cleanup = () => {
+        setPrintingMessageId(null);
+        window.removeEventListener('afterprint', cleanup);
+      };
+      window.addEventListener('afterprint', cleanup);
+      window.print();
+      window.setTimeout(cleanup, 1500);
+    }, 60);
+  };
+
   const handlePreferenceChange = <K extends keyof SavedPrefs>(
     key: K,
     value: SavedPrefs[K]
@@ -1351,19 +2028,17 @@ export default function App() {
           </span>
           <span
             className={`text-xs font-mono tabular-nums ${
-              hasChatToken || webhooks.length > 0
+              hasChatToken || webhooks.length > 0 || isSignedIn
                 ? 'text-emerald-600 dark:text-emerald-400'
-                : isSignedIn
-                  ? 'text-blue-600 dark:text-blue-400'
-                  : 'text-amber-600 dark:text-amber-400'
+                : 'text-amber-600 dark:text-amber-400'
             }`}
           >
-            {hasChatToken
+            {hasChatToken && chatSpaces.length > 0
               ? chatSpaces.length
               : webhooks.length > 0
                 ? webhooks.length
                 : isSignedIn
-                  ? 'گۆگڵ'
+                  ? localChatSpaces.length
                   : 'بەستنەوە'}
           </span>
         </button>
@@ -1439,7 +2114,7 @@ export default function App() {
               {user?.displayName || user?.email}
             </span>
             <span className="text-emerald-600 dark:text-emerald-400 font-mono tabular-nums shrink-0">
-              {hasChatToken
+              {hasChatToken && chatSpaces.length > 0
                 ? `${chatSpaces.length} سپەیس`
                 : webhooks.length > 0
                   ? `${webhooks.length} Webhook`
@@ -1547,9 +2222,50 @@ export default function App() {
     </div>
   );
 
+  const printingMessage = useMemo(
+    () =>
+      printingMessageId
+        ? messages.find((m) => m.id === printingMessageId) || null
+        : null,
+    [printingMessageId, messages]
+  );
+
   return (
-    <div className="h-screen h-dvh bg-white dark:bg-[#090d16] text-[#0f172a] dark:text-[#f1f5f9] flex overflow-hidden">
-      <OfflineIndicator />
+    <>
+      {printingMessage && (
+        <div
+          dir="auto"
+          className="hidden print:block print-only-target p-6 bg-white text-slate-900 space-y-4"
+        >
+          <div className="border-b border-slate-200 pb-3 flex items-center justify-between text-xs text-slate-500">
+            <span className="font-bold text-slate-900 text-sm">Saad · سەعد</span>
+            <span className="font-mono">
+              {new Date(printingMessage.timestamp).toLocaleString()}
+            </span>
+          </div>
+          {printingMessage.visuals?.map((vis) => (
+            <GeneratedVisualCard key={vis.id} visual={vis} />
+          ))}
+          <MarkdownText text={printingMessage.text} />
+          {printingMessage.sources && printingMessage.sources.length > 0 && (
+            <div className="pt-3 border-t border-slate-200 space-y-1 text-xs">
+              <div className="font-semibold">سەرچاوەکان</div>
+              {printingMessage.sources.map((s) => (
+                <div key={s.url}>
+                  {s.title || s.domain}: {s.url}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div
+        className={`h-screen h-dvh bg-white dark:bg-[#090d16] text-[#0f172a] dark:text-[#f1f5f9] flex overflow-hidden ${
+          printingMessage ? 'no-print' : ''
+        }`}
+      >
+        <OfflineIndicator />
 
       {/* Desktop Workspace Sidebar (288px) */}
       <aside className="hidden lg:flex lg:flex-col w-72 shrink-0 bg-[#f8fafc] dark:bg-[#0f172a] border-l border-slate-200/80 dark:border-slate-800">
@@ -1714,19 +2430,27 @@ export default function App() {
             webhooks={webhooks}
             selectedWebhookId={selectedWebhookId}
             webhookMessages={webhookMessages}
+            localSpaces={localChatSpaces}
+            selectedLocalSpaceId={selectedLocalSpaceId}
             isLoadingSpaces={isLoadingSpaces}
             isLoadingMessages={isLoadingChatMessages}
             chatError={chatError}
+            chatTurnedOffNotice={chatTurnedOffNotice}
             language={prefs.language}
             onConnectGoogleAccount={connectGoogleAccount}
             onConnectGoogleChat={connectGoogleChat}
             onDisconnectGoogle={disconnectGoogle}
             onClearAuthError={clearAuthError}
+            onDismissChatTurnedOffNotice={() => setChatTurnedOffNotice(false)}
             onRefreshSpaces={() => loadSpaces()}
             onSelectSpace={handleSelectSpace}
             onSelectWebhook={handleSelectWebhook}
             onAddWebhook={handleAddWebhook}
             onRemoveWebhook={handleRemoveWebhook}
+            onSelectLocalSpace={handleSelectLocalSpace}
+            onCreateLocalSpace={handleCreateLocalSpace}
+            onDeleteLocalSpace={handleDeleteLocalSpace}
+            onSendLocalMessage={handleSendLocalMessage}
             onRefreshMessages={() => loadSpaceDetails(selectedSpace)}
             onRequestSendMessage={(targetId, text) =>
               handleOpenChatShareModal(text, targetId)
@@ -1762,12 +2486,19 @@ export default function App() {
                       </p>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {QUICK_PROMPTS.map((item) => (
                         <button
                           key={item.title}
                           type="button"
-                          onClick={() => void sendIntelQuery(item.prompt)}
+                          onClick={() => {
+                            if (item.action === 'upload') {
+                              setInputText(item.prompt);
+                              fileInputRef.current?.click();
+                            } else {
+                              void sendIntelQuery(item.prompt);
+                            }
+                          }}
                           className="p-4 min-h-[104px] rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-[#f8fafc] dark:bg-[#0f172a] hover:border-blue-600/70 dark:hover:border-blue-500/70 hover:bg-white dark:hover:bg-slate-900 transition-colors text-right flex flex-col justify-between gap-2"
                         >
                           <div className="text-xs font-bold text-blue-700 dark:text-blue-400">
@@ -1802,28 +2533,34 @@ export default function App() {
                               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void sendIntelQuery(msg.retryQuery, {
-                                      useSearchOverride: msg.usedSearch ?? true,
-                                    })
-                                  }
-                                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800"
+                                  onClick={() => {
+                                    if (msg.retryAction === 'image' && msg.retryQuery) {
+                                      void handleGenerateImage(msg.retryQuery);
+                                    } else {
+                                      void sendIntelQuery(msg.retryQuery, {
+                                        useSearchOverride: msg.usedSearch ?? true,
+                                      });
+                                    }
+                                  }}
+                                  className="min-h-[40px] px-4 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800"
                                 >
                                   دووبارە هەوڵبدەرەوە
                                 </button>
-                                {(msg.isRateLimit || msg.isUnavailable) && msg.usedSearch && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void sendIntelQuery(msg.retryQuery, {
-                                        useSearchOverride: false,
-                                      })
-                                    }
-                                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800"
-                                  >
-                                    پرسیار بەبێ گەڕانی وێب
-                                  </button>
-                                )}
+                                {msg.retryAction !== 'image' &&
+                                  (msg.isRateLimit || msg.isUnavailable) &&
+                                  msg.usedSearch && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void sendIntelQuery(msg.retryQuery, {
+                                          useSearchOverride: false,
+                                        })
+                                      }
+                                      className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold text-blue-700 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                                    >
+                                      پرسیار بەبێ گەڕانی وێب
+                                    </button>
+                                  )}
                               </div>
                             )}
                           </div>
@@ -1835,10 +2572,34 @@ export default function App() {
                       if (isUser) {
                         return (
                           <div key={msg.id} className="flex justify-start">
-                            <div className="max-w-[90%] sm:max-w-[78%] px-4 py-3 rounded-2xl rounded-ss-xs bg-slate-100 dark:bg-slate-800/90 text-slate-950 dark:text-slate-50 text-sm sm:text-base leading-relaxed whitespace-pre-wrap break-words">
+                            <div className="max-w-[90%] sm:max-w-[78%] px-4 py-3 rounded-2xl rounded-ss-xs bg-slate-100 dark:bg-slate-800/90 text-slate-950 dark:text-slate-50 text-sm sm:text-base leading-relaxed whitespace-pre-wrap break-words space-y-2.5">
+                              {msg.attachments && msg.attachments.length > 0 && (
+                                <div className="flex flex-wrap gap-2">
+                                  {msg.attachments.map((att) =>
+                                    att.kind === 'image' && att.previewUrl ? (
+                                      <img
+                                        key={att.id}
+                                        src={att.previewUrl}
+                                        alt={att.name}
+                                        className="max-h-44 rounded-xl border border-slate-200 dark:border-slate-700 object-contain bg-white dark:bg-slate-900"
+                                      />
+                                    ) : (
+                                      <div
+                                        key={att.id}
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200"
+                                      >
+                                        <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                                        <span className="truncate max-w-[180px]" dir="ltr">
+                                          {att.name}
+                                        </span>
+                                      </div>
+                                    )
+                                  )}
+                                </div>
+                              )}
                               <div dir="auto">{msg.text}</div>
                               {msg.attachedUrls && msg.attachedUrls.length > 0 && (
-                                <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs text-blue-700 dark:text-blue-300 space-y-1">
+                                <div className="pt-2 border-t border-slate-200 dark:border-slate-700 text-xs text-blue-700 dark:text-blue-300 space-y-1">
                                   {msg.attachedUrls.map((u) => (
                                     <div key={u} dir="ltr" className="truncate font-mono">
                                       {u}
@@ -1869,12 +2630,60 @@ export default function App() {
                               <Sparkles className="w-3.5 h-3.5" />
                             </div>
 
-                            <div className="flex-1 min-w-0 text-sm sm:text-[15.5px] text-slate-900 dark:text-slate-100">
+                            <div className="flex-1 min-w-0 text-base sm:text-[17px] text-slate-900 dark:text-slate-100 leading-relaxed">
+                              {msg.generatedImages && msg.generatedImages.length > 0 && (
+                                <div className="space-y-3 mb-3">
+                                  {msg.generatedImages.map((gImg) => (
+                                    <div
+                                      key={gImg.id}
+                                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-hidden shadow-xs"
+                                    >
+                                      <div className="p-2 bg-slate-50 dark:bg-slate-900/50 flex justify-center">
+                                        <img
+                                          src={gImg.url}
+                                          alt={gImg.prompt || 'وێنەی دروستکراو'}
+                                          referrerPolicy="no-referrer"
+                                          className="max-h-[460px] w-auto rounded-xl object-contain"
+                                        />
+                                      </div>
+                                      <div className="px-4 py-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
+                                        <span className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 truncate max-w-[260px]">
+                                          {gImg.prompt || 'وێنەی AI'}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDownloadGeneratedImage(gImg)}
+                                          className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
+                                        >
+                                          <Download className="w-4 h-4" />
+                                          <span>داگرتنی وێنە</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {msg.visuals && msg.visuals.length > 0 && (
+                                <div className="space-y-3 mb-2">
+                                  {msg.visuals.map((vis) => (
+                                    <GeneratedVisualCard key={vis.id} visual={vis} />
+                                  ))}
+                                </div>
+                              )}
+
                               {msg.text ? (
                                 <MarkdownText text={msg.text} />
                               ) : msg.isStreaming ? (
-                                <div className="py-1 text-sm text-slate-500 dark:text-slate-400">
-                                  دەگەڕێت و وەڵام ئامادە دەکات…
+                                <div className="py-2 inline-flex items-center gap-2.5 text-base text-slate-600 dark:text-slate-300">
+                                  <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                  <span>
+                                    {msg.mode === 'image'
+                                      ? 'وێنەکە دروست دەکرێت…'
+                                      : msg.mode === 'file'
+                                        ? 'فایلەکە شیکار دەکرێت…'
+                                        : 'دەگەڕێت و وەڵام ئامادە دەکات…'}
+                                  </span>
                                 </div>
                               ) : null}
 
@@ -1918,11 +2727,15 @@ export default function App() {
                                     <span>
                                       {msg.mode === 'voice'
                                         ? 'دەنگی ڕاستەوخۆ'
-                                        : 'گەڕانی ڕاستەوخۆ'}
+                                        : msg.mode === 'image'
+                                          ? 'دروستکردنی وێنە'
+                                          : msg.mode === 'file'
+                                            ? 'شیکردنەوەی فایل'
+                                            : 'گەڕانی ڕاستەوخۆ'}
                                     </span>
                                   </div>
 
-                                  <div className="flex items-center gap-3">
+                                  <div className="flex flex-wrap items-center gap-3">
                                     <button
                                       type="button"
                                       onClick={() => handleRegenerateLast(msgIdx)}
@@ -1930,6 +2743,24 @@ export default function App() {
                                     >
                                       <RotateCcw className="w-3.5 h-3.5" />
                                       <span>دووبارە</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePrintMessage(msg.id)}
+                                      className="inline-flex items-center gap-1 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                      <span>PDF / چاپ</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadMarkdown(msg)}
+                                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>Markdown</span>
                                     </button>
 
                                     <button
@@ -1977,7 +2808,101 @@ export default function App() {
             {/* Bottom Gemini-Style Composer & Live Voice Dock */}
             <footer className="shrink-0 px-4 sm:px-8 pt-2 pb-safe bg-white dark:bg-[#090d16]">
               <div className="max-w-3xl mx-auto">
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#f8fafc] dark:bg-[#0f172a] p-3 space-y-2.5 focus-within:border-blue-600/80 dark:focus-within:border-blue-500/80 transition-colors">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".png,.jpg,.jpeg,.webp,.pdf,image/png,image/jpeg,image/webp,application/pdf,.txt,.md,.csv,.json,.ts,.tsx,.js,.jsx,.py"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      void handleFilesSelected(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      void handleFilesSelected(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingFiles(true);
+                  }}
+                  onDragLeave={() => setIsDraggingFiles(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDraggingFiles(false);
+                    if (e.dataTransfer.files?.length) {
+                      void handleFilesSelected(e.dataTransfer.files);
+                    }
+                  }}
+                  className={`rounded-2xl border bg-[#f8fafc] dark:bg-[#0f172a] p-3 sm:p-3.5 space-y-2.5 transition-colors ${
+                    isDraggingFiles
+                      ? 'border-blue-600 bg-blue-50/40 dark:bg-blue-950/20'
+                      : 'border-slate-200 dark:border-slate-800 focus-within:border-blue-600/80 dark:focus-within:border-blue-500/80'
+                  }`}
+                >
+                  {/* Pending Image / PDF / Document Attachments Preview Strip */}
+                  {(pendingAttachments.length > 0 || attachmentError) && (
+                    <div className="space-y-2 pb-1">
+                      {pendingAttachments.length > 0 && (
+                        <div className="flex flex-wrap gap-2.5">
+                          {pendingAttachments.map((att) => (
+                            <div
+                              key={att.id}
+                              className="relative flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 text-sm"
+                            >
+                              {att.kind === 'image' && att.previewUrl ? (
+                                <img
+                                  src={att.previewUrl}
+                                  alt={att.name}
+                                  className="w-12 h-12 rounded-lg object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                                />
+                              ) : (
+                                <div className="w-12 h-12 rounded-lg bg-blue-50 dark:bg-blue-950/50 flex items-center justify-center shrink-0">
+                                  <FileText className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                                </div>
+                              )}
+                              <div className="min-w-0 max-w-[150px]">
+                                <div className="truncate font-semibold text-xs sm:text-sm text-slate-800 dark:text-slate-100" dir="ltr">
+                                  {att.name}
+                                </div>
+                                <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                                  {Math.max(1, Math.round(att.size / 1024))} KB
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRemovePendingAttachment(att.id)}
+                                aria-label={`لابردنی ${att.name}`}
+                                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400 inline-flex items-center gap-1 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>لابردن</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {attachmentError && (
+                        <p role="alert" className="text-sm font-medium text-red-600 dark:text-red-400">
+                          {attachmentError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {/* Optional URL Input */}
                   {urlInputOpen && (
                     <div className="flex items-center gap-2 pb-1">
@@ -1987,7 +2912,7 @@ export default function App() {
                         value={urlInputText}
                         onChange={(e) => setUrlInputText(e.target.value)}
                         placeholder="https://x.com/... یان لینکی هەواڵ / Reddit / YouTube دابنێ"
-                        className="flex-1 min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className="flex-1 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
                       <button
                         type="button"
@@ -1995,14 +2920,14 @@ export default function App() {
                           setUrlInputOpen(false);
                           setUrlInputText('');
                         }}
-                        className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white"
+                        className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white"
                       >
                         لابردن
                       </button>
                     </div>
                   )}
 
-                  {/* Textarea + Voice + Submit/Stop */}
+                  {/* Textarea + Voice + Create Image + Submit/Stop */}
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -2012,7 +2937,7 @@ export default function App() {
                         void sendIntelQuery();
                       }
                     }}
-                    className="flex items-end gap-2"
+                    className="flex flex-wrap sm:flex-nowrap items-end gap-2"
                   >
                     {/* Live 24kHz Voice Button */}
                     <div className="relative w-11 h-11 shrink-0">
@@ -2051,6 +2976,13 @@ export default function App() {
                       dir="auto"
                       value={inputText}
                       onChange={(e) => setInputText(e.target.value)}
+                      onPaste={(e) => {
+                        const items = e.clipboardData?.files;
+                        if (items && items.length > 0) {
+                          e.preventDefault();
+                          void handleFilesSelected(items);
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if (
                           e.key === 'Enter' &&
@@ -2066,59 +2998,97 @@ export default function App() {
                       placeholder={
                         connectionState === 'live'
                           ? 'دەتوانیت قسە بکەیت یان لێرە بنووسیت…'
-                          : 'هەر پرسیارێکت هەیە لێرە بینووسە…'
+                          : 'پرسیار بنووسە، فایل هاوپێچ بکە، یان وەسفی وێنە بنووسە…'
                       }
                       aria-label="پرسیار"
-                      className="flex-1 min-w-0 max-h-[148px] resize-none bg-transparent px-2 py-2.5 text-sm sm:text-base text-slate-950 dark:text-slate-50 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none leading-relaxed"
+                      className="flex-1 min-w-[160px] max-h-[160px] resize-none bg-transparent px-2 py-2.5 text-base sm:text-[17px] text-slate-950 dark:text-slate-50 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none leading-relaxed"
                     />
 
-                    {isSearching ? (
+                    <div className="flex items-center gap-2 shrink-0 ms-auto">
                       <button
                         type="button"
-                        onClick={handleStopGenerating}
-                        className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-950 font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        disabled={isSearching}
+                        onClick={() => void handleGenerateImage()}
+                        className="min-h-[44px] px-3.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 font-semibold text-sm inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
                       >
-                        <Square className="w-3.5 h-3.5 fill-current" />
-                        <span>وەستاندن</span>
+                        <ImagePlus className="w-4 h-4 shrink-0" />
+                        <span>
+                          {pendingAttachments.some((a) => a.kind === 'image')
+                            ? 'دەستکاری وێنە'
+                            : 'دروستکردنی وێنە'}
+                        </span>
                       </button>
-                    ) : (
-                      <button
-                        type="submit"
-                        disabled={!inputText.trim()}
-                        className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-                      >
-                        <Send className="w-4 h-4" />
-                        <span className="hidden sm:inline">ناردن</span>
-                      </button>
-                    )}
+
+                      {isSearching ? (
+                        <button
+                          type="button"
+                          onClick={handleStopGenerating}
+                          className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-950 font-semibold text-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>وەستاندن</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="submit"
+                          disabled={!inputText.trim() && pendingAttachments.length === 0}
+                          className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                        >
+                          <Send className="w-4 h-4" />
+                          <span>ناردن</span>
+                        </button>
+                      )}
+                    </div>
                   </form>
 
                   {/* Compact Interactive Tool Controls Row */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
                     <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors ${
+                          pendingAttachments.length > 0
+                            ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-400'
+                            : 'hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        <Paperclip className="w-4 h-4" />
+                        <span>هاوپێچ (وێنە / PDF)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => cameraInputRef.current?.click()}
+                        className="min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>کامێرا</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setUseLiveSearch((prev) => !prev)}
-                        className={`inline-flex items-center gap-1.5 font-medium transition-colors ${
+                        className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors ${
                           useLiveSearch
                             ? 'text-blue-700 dark:text-blue-400'
                             : 'hover:text-slate-800 dark:hover:text-slate-200'
                         }`}
                       >
-                        <Globe className="w-3.5 h-3.5" />
+                        <Globe className="w-4 h-4" />
                         <span>گەڕانی وێب: {useLiveSearch ? 'کراوەیە' : 'ناچالاک'}</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setUrlInputOpen((prev) => !prev)}
-                        className={`inline-flex items-center gap-1.5 font-medium transition-colors ${
+                        className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors ${
                           urlInputOpen || urlInputText
                             ? 'text-blue-700 dark:text-blue-400'
                             : 'hover:text-slate-800 dark:hover:text-slate-200'
                         }`}
                       >
-                        <Link2 className="w-3.5 h-3.5" />
+                        <Link2 className="w-4 h-4" />
                         <span>شیکردنەوەی لینک</span>
                       </button>
 
@@ -2126,13 +3096,13 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setIncludeChatContext((prev) => !prev)}
-                          className={`inline-flex items-center gap-1.5 font-medium transition-colors ${
+                          className={`min-h-[38px] px-2.5 py-1 rounded-xl inline-flex items-center gap-1.5 font-medium transition-colors ${
                             includeChatContext
                               ? 'text-blue-700 dark:text-blue-400'
                               : 'hover:text-slate-800 dark:hover:text-slate-200'
                           }`}
                         >
-                          <MessageSquare className="w-3.5 h-3.5" />
+                          <MessageSquare className="w-4 h-4" />
                           <span>
                             {activeSpaceObj?.displayName || 'Google Chat'}
                           </span>
@@ -2148,7 +3118,7 @@ export default function App() {
                           }`}
                         />
                       )}
-                      <span role="status" className="text-[11px] font-medium">
+                      <span role="status" className="text-xs font-medium">
                         {isModelThinking
                           ? 'بیردەکاتەوە…'
                           : statusText}
@@ -2168,6 +3138,7 @@ export default function App() {
         initialText={confirmModalText}
         spaces={chatSpaces}
         webhooks={webhooks}
+        localSpaces={localChatSpaces}
         selectedTargetId={confirmTargetSpace}
         hasChatToken={hasChatToken}
         isConnectingChat={isConnectingChat}
@@ -2176,6 +3147,7 @@ export default function App() {
         onConfirmSend={handleConfirmedSendToChat}
         onClose={() => setConfirmModalOpen(false)}
       />
-    </div>
+      </div>
+    </>
   );
 }

@@ -10,6 +10,32 @@ export interface GroundingSource {
   domain: string;
 }
 
+export interface IntelAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'pdf' | 'text';
+  data?: string;
+  previewUrl?: string;
+  textContent?: string;
+}
+
+export interface GeneratedVisual {
+  id: string;
+  title: string;
+  svg: string;
+  aspectRatio?: string;
+  caption?: string;
+}
+
+export interface GeneratedImage {
+  id: string;
+  url: string;
+  mimeType?: string;
+  prompt?: string;
+}
+
 export interface IntelMessage {
   id: string;
   role: 'user' | 'bot' | 'err';
@@ -18,11 +44,15 @@ export interface IntelMessage {
   sources?: GroundingSource[];
   searchQueries?: string[];
   attachedUrls?: string[];
-  mode?: 'search' | 'voice';
+  attachments?: IntelAttachment[];
+  visuals?: GeneratedVisual[];
+  generatedImages?: GeneratedImage[];
+  mode?: 'search' | 'voice' | 'image' | 'file';
   isStreaming?: boolean;
   isRateLimit?: boolean;
   isUnavailable?: boolean;
   retryQuery?: string;
+  retryAction?: 'intel' | 'image';
   errorDetail?: string;
   usedSearch?: boolean;
 }
@@ -105,6 +135,13 @@ export interface GoogleChatWebhook {
   name: string;
   url: string;
   createdAt: number;
+}
+
+export interface LocalChatSpace {
+  id: string;
+  name: string;
+  createdAt: number;
+  messages: GoogleChatMessage[];
 }
 
 export interface SavedPrefs {

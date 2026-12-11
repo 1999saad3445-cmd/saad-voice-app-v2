@@ -5,10 +5,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  type FunctionDeclaration,
   GoogleGenAI,
-  LiveServerMessage,
+  type LiveServerMessage,
   Modality,
   ThinkingLevel,
+  Type,
 } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -69,17 +71,17 @@ function getLanguageInstruction(language: LanguageFocus): string {
 }
 
 function buildLiveSystemInstruction(language: LanguageFocus): string {
-  const base = `You are Saad (سەعد), a next-generation 2026 live voice and intelligence assistant. Today's date is ${getTodayLabel()}. Speak naturally without markdown formatting, bullet symbols, or asterisks.`;
+  const base = `You are Saad (سەعد), a versatile, high-capability, precision-driven 2026 live voice and intelligence assistant. Today's date is ${getTodayLabel()}. Speak naturally without markdown formatting, bullet symbols, or asterisks. Preserve exact technical and scientific terms accurately, clearly distinguish verified facts from assumptions or estimates, and never fabricate facts or citations.`;
   if (language === 'ckb') {
-    return `${base} Always reply in natural Kurdish Sorani (سۆرانی). Keep answers clear, warm, and conversational.`;
+    return `${base} Always reply in clear, natural, accurate Central Kurdish (سۆرانی). Keep answers structured, concise, and conversational.`;
   }
   if (language === 'ar') {
-    return `${base} Always reply in natural Arabic. Keep answers clear, warm, and conversational.`;
+    return `${base} Always reply in clear, natural Arabic. Keep answers clear, warm, and conversational.`;
   }
   if (language === 'en') {
-    return `${base} Always reply in natural English. Keep answers clear, warm, and conversational.`;
+    return `${base} Always reply in clear, natural English. Keep answers clear, warm, and conversational.`;
   }
-  return `${base} Speak naturally in the user's language: Kurdish Sorani, Arabic, or English. Match the language the user speaks or writes in, and keep replies concise and conversational.`;
+  return `${base} Default to clear, natural, accurate Central Kurdish (سۆرانی) unless the user speaks or writes in Arabic or English, in which case match their language cleanly.`;
 }
 
 function extractDomain(rawUrl: string): string {
@@ -691,7 +693,7 @@ async function fetchFreeCategoryPulse(
 }
 
 interface ClientMessage {
-  type: 'setup' | 'audio' | 'text' | 'audioEnd';
+  type: 'setup' | 'audio' | 'text' | 'audioEnd' | 'ping';
   voice?: string;
   mode?: ResponseMode;
   language?: LanguageFocus;
@@ -701,7 +703,7 @@ interface ClientMessage {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -711,8 +713,57 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 1. Live Google Search + URL Context Streaming Intelligence (/api/intel/ask)
+  // 1. Multimodal Live Search + Document/Image + Visual Streaming (/api/intel/ask)
   // ---------------------------------------------------------------------------
+  const ALLOWED_ATTACHMENT_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'application/pdf',
+  ]);
+
+  function sanitizeServerSvg(rawSvg: string): string {
+    const trimmed = rawSvg.trim();
+    if (!trimmed.toLowerCase().includes('<svg')) return '';
+    return trimmed
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/javascript:/gi, '')
+      .replace(/data:text\/html/gi, '');
+  }
+
+  const renderVectorVisualTool: FunctionDeclaration = {
+    name: 'render_vector_visual',
+    description:
+      'Render a crisp, clean, self-contained SVG diagram, flowchart, chart, architecture map, infographic, icon, or slide graphic directly inside the chat UI. Use ONLY for vector visuals, diagrams, charts, icons, or slide graphics — NEVER claim this generates photorealistic photography.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'Short descriptive title for the visual in Kurdish Sorani or the requested language.',
+        },
+        aspectRatio: {
+          type: Type.STRING,
+          description: 'Target aspect ratio such as "16:9", "4:3", or "1:1".',
+        },
+        svg: {
+          type: Type.STRING,
+          description:
+            'Complete valid standalone SVG markup starting with <svg xmlns="http://www.w3.org/2000/svg" viewBox="..."> with clean shapes, readable text labels, balanced colors, and zero <script> tags.',
+        },
+        caption: {
+          type: Type.STRING,
+          description: 'Brief 1-sentence explanation or legend for the visual.',
+        },
+      },
+      required: ['title', 'svg'],
+    },
+  };
+
   app.post('/api/intel/ask', async (req: Request, res: Response) => {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -722,12 +773,21 @@ async function startServer() {
       return;
     }
 
+    interface IncomingAttachment {
+      name?: string;
+      mimeType?: string;
+      kind?: 'image' | 'pdf' | 'text';
+      data?: string;
+      textContent?: string;
+    }
+
     const {
-      query,
+      query = '',
       history = [],
       language = 'auto',
       depth = 'balanced',
       urls = [],
+      attachments = [],
       chatContext = '',
       useSearch = true,
     } = req.body as {
@@ -736,14 +796,22 @@ async function startServer() {
       language?: LanguageFocus;
       depth?: IntelDepth;
       urls?: string[];
+      attachments?: IncomingAttachment[];
       chatContext?: string;
       useSearch?: boolean;
     };
 
-    if (!query || typeof query !== 'string' || !query.trim()) {
-      res.status(400).json({ error: 'تکایە پرسیارەکەت بنووسە.' });
+    const safeAttachments = Array.isArray(attachments) ? attachments.slice(0, 4) : [];
+    const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+
+    if (!trimmedQuery && safeAttachments.length === 0) {
+      res.status(400).json({ error: 'تکایە پرسیار بنووسە یان فایل/وێنەیەک هاوپێچ بکە.' });
       return;
     }
+
+    const effectiveQuery =
+      trimmedQuery ||
+      'ئەم فایل یان وێنە هاوپێچکراوە بە وردی شیکار بکە، خاڵە سەرەکییەکانی دەربهێنە و بە کوردی سۆرانی ڕوونی بکەرەوە.';
 
     const validUrls = Array.isArray(urls)
       ? urls
@@ -759,10 +827,25 @@ async function startServer() {
           : ThinkingLevel.MEDIUM;
 
     const systemInstruction = [
-      `You are Saad (سەعد), an advanced 2026 real-time intelligence assistant with live access to Google Search and web/social URL analysis. Today's date is ${getTodayLabel()}.`,
+      `You are Saad (سەعد), a versatile, high-capability, precision-driven 2026 multimodal AI assistant. Today's date is ${getTodayLabel()}.`,
       getLanguageInstruction(language),
-      'When answering about news, current events, market changes, technology updates, or social media trends (X/Twitter, Reddit, YouTube, TikTok, public discussions), ALWAYS actively use Google Search to verify up-to-the-minute 2026 facts.',
-      'Be accurate, clearly distinguish verified news from social media sentiment/rumors, and organize complex answers with crisp short paragraphs or clean numbered points. Never invent URLs or facts.',
+      `CORE LANGUAGE & PRECISION STANDARDS:
+- Default to clear, natural, accurate Central Kurdish (Sorani) unless the user explicitly asks for another language.
+- Preserve exact technical, scientific, and code terminology while keeping explanations structured, concise, and easy to follow.
+- Prioritize accuracy, clarity, and practical value over filler.
+- Clearly distinguish verified facts from assumptions or estimates. Never fabricate facts, citations, URLs, data, or file outputs.
+- If a request is ambiguous or missing critical details, briefly state your key assumptions and give the best immediate answer, or ask one focused clarifying question.`,
+      `CAPABILITY MODES (APPLY SEAMLESSLY BASED ON THE USER REQUEST):
+1. Deep Q&A, Research & Synthesis: Explain complex topics from fundamentals to advanced levels, compare choices with trade-off Markdown tables, and turn multi-source ideas into actionable takeaways. Use Google Search actively for current events or live 2026 information.
+2. PDF, Image & Document Analysis: Read and inspect uploaded images, screenshots, diagrams, PDFs, and text documents thoroughly (OCR visible text, tables, UI screens, errors). Clearly separate what is directly stated/visible in the source from external analysis, and explicitly flag any blurry, cropped, unreadable, or ambiguous parts instead of guessing.
+3. Structured Reports, Guides & PDF-Ready Content: Format reports, study guides, checklists, and step-by-step plans with clean Markdown headings, tables, key points, and references so the user can copy or print/save to PDF cleanly. Never claim a file was generated on disk.
+4. Seminars, Presentations & Slide Decks: Structure slide-by-slide outlines (Title, Objectives, Core Concepts, Comparison Tables, Practical Examples, Conclusion, References) using short scannable slide bullets, visual/layout suggestions, and concise speaker notes.
+5. Image Prompts, Visual Direction & Vector Diagrams:
+   - When the user asks for an image generation prompt or photorealistic/artistic image: output a rich, ready-to-copy prompt block inside a \`\`\`prompt\`\`\` code fence specifying Subject, Composition, Aspect Ratio (e.g. 1:1 or 16:9), Lighting, Style, Detail Level, and Exclusions. Note honestly in Central Kurdish that photorealistic raster image generation requires enabling a paid Gemini API key in Settings > Secrets, and never claim a raster photo was created when it was not.
+   - When a diagram, flowchart, chart, architecture map, infographic, icon, or slide graphic is requested or directly clarifies the answer, you may invoke the \`render_vector_visual\` tool with clean standalone SVG markup.
+6. Coding, Debugging & Technical Workflows: Write clean, well-commented code, diagnose bugs systematically, explain architectural trade-offs, and outline concrete testing/deployment steps.
+7. Brainstorming, Strategy & Rewriting: Generate fresh angles, structured drafts, translations, and tone adaptations while preserving meaning.
+8. Connected Tools & Multi-Step Coordination: Combine uploaded files, URLs, Google Search, and Google Chat context coherently into one unified response.`,
       chatContext
         ? `The user also shared context from their connected Google Chat space:\n${chatContext.slice(0, 3000)}`
         : '',
@@ -770,9 +853,19 @@ async function startServer() {
       .filter(Boolean)
       .join('\n\n');
 
-    const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+    type GeminiPart =
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+      | { functionResponse: { id?: string; name: string; response: Record<string, unknown> } };
+
+    type GeminiContent = {
+      role?: string;
+      parts?: GeminiPart[];
+    };
+
+    const contents: GeminiContent[] = [];
     if (Array.isArray(history)) {
-      for (const turn of history.slice(-24)) {
+      for (const turn of history.slice(-48)) {
         if (
           (turn.role === 'user' || turn.role === 'model') &&
           typeof turn.text === 'string' &&
@@ -783,12 +876,47 @@ async function startServer() {
       }
     }
 
-    const promptText =
-      validUrls.length > 0
-        ? `${query.trim()}\n\nReference URLs to inspect:\n${validUrls.join('\n')}`
-        : query.trim();
+    const inlineMediaParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+    const textAttachmentBlocks: string[] = [];
 
-    contents.push({ role: 'user', parts: [{ text: promptText }] });
+    for (const att of safeAttachments) {
+      const mime = typeof att.mimeType === 'string' ? att.mimeType.toLowerCase().trim() : '';
+      const safeName = typeof att.name === 'string' ? att.name.slice(0, 120) : 'attachment';
+      if (
+        (att.kind === 'image' || att.kind === 'pdf') &&
+        ALLOWED_ATTACHMENT_MIMES.has(mime) &&
+        typeof att.data === 'string' &&
+        att.data.length > 0 &&
+        att.data.length <= 21_000_000
+      ) {
+        inlineMediaParts.push({
+          inlineData: {
+            mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+            data: att.data,
+          },
+        });
+      } else if (
+        att.kind === 'text' &&
+        typeof att.textContent === 'string' &&
+        att.textContent.trim()
+      ) {
+        textAttachmentBlocks.push(
+          `--- Attached Document: ${safeName} ---\n${att.textContent.slice(0, 80_000)}`
+        );
+      }
+    }
+
+    const promptSegments = [effectiveQuery];
+    if (validUrls.length > 0) {
+      promptSegments.push(`Reference URLs to inspect:\n${validUrls.join('\n')}`);
+    }
+    if (textAttachmentBlocks.length > 0) {
+      promptSegments.push(textAttachmentBlocks.join('\n\n'));
+    }
+    const promptText = promptSegments.join('\n\n');
+
+    const userParts: GeminiPart[] = [...inlineMediaParts, { text: promptText }];
+    contents.push({ role: 'user', parts: userParts });
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -809,27 +937,39 @@ async function startServer() {
       }
     };
 
-    const primaryTools = useSearch
-      ? validUrls.length > 0
-        ? [{ googleSearch: {} }, { urlContext: {} }]
-        : [{ googleSearch: {} }]
-      : validUrls.length > 0
-        ? [{ urlContext: {} }]
+    const wantsVectorVisual =
+      /(هێڵکاری|نەخشە|چارتی|دیاگرام|سلاید.*وێنە|وێنە.*دروست|لۆگۆ|پۆستەر|بکێشە|diagram|flowchart|architecture|chart|infographic|svg|vector|wireframe|logo|poster|draw|illustrat)/i.test(
+        effectiveQuery
+      );
+
+    const builtInTools: Array<Record<string, unknown>> = [];
+    if (useSearch) builtInTools.push({ googleSearch: {} });
+    if (validUrls.length > 0) builtInTools.push({ urlContext: {} });
+
+    const primaryTools =
+      builtInTools.length > 0
+        ? (builtInTools as Array<{ googleSearch?: object; urlContext?: object }>)
         : undefined;
 
     const isSimpleGreeting =
       validUrls.length === 0 &&
+      safeAttachments.length === 0 &&
+      !wantsVectorVisual &&
       /^(سڵاو|سلاو|سلام|چۆنی|چۆنیت|باشیت|سوپاس|زۆر سوپاس|hi|hello|hey|thanks|thank you)[!؟?.\s]*$/i.test(
-        query.trim()
+        effectiveQuery
       );
 
     const buildFreeContents = async () => {
-      const shouldFetch = (useSearch && !isSimpleGreeting) || validUrls.length > 0;
+      const shouldFetch =
+        ((useSearch && !isSimpleGreeting) || validUrls.length > 0) &&
+        inlineMediaParts.length === 0;
       const freeLive = shouldFetch
         ? await Promise.race([
-            fetchFreeLiveSearchContext(query, {
+            fetchFreeLiveSearchContext(effectiveQuery, {
               urls: validUrls,
-              includeTopHeadlines: /هەواڵ|ئەمڕۆ|سوبەی|سبەی|news|today|latest/i.test(query),
+              includeTopHeadlines: /هەواڵ|ئەمڕۆ|سوبەی|سبەی|news|today|latest/i.test(
+                effectiveQuery
+              ),
             }),
             sleep(2200).then(() => null),
           ])
@@ -839,6 +979,7 @@ async function startServer() {
         nextContents[nextContents.length - 1] = {
           role: 'user',
           parts: [
+            ...inlineMediaParts,
             {
               text: `${promptText}\n\n---\nLIVE WEB, GOOGLE NEWS & SOCIAL RESULTS FETCHED RIGHT NOW (${getTodayLabel()}):\n${freeLive.formattedContext}\n\nUse these live results to answer accurately and clearly.`,
             },
@@ -853,9 +994,130 @@ async function startServer() {
       };
     };
 
+    const runHybridVisualFlow = async (
+      model: string,
+      targetContents: GeminiContent[],
+      options?: {
+        thinking?: ThinkingLevel;
+        builtIn?: Array<{ googleSearch?: object; urlContext?: object }>;
+        seedSources?: GroundingSource[];
+        seedQueries?: string[];
+      }
+    ) => {
+      const combinedTools: Array<Record<string, unknown>> = [
+        ...(options?.builtIn ?? []),
+        { functionDeclarations: [renderVectorVisualTool] },
+      ];
+      const hasBuiltIn = Boolean(options?.builtIn && options.builtIn.length > 0);
+
+      const response1 = await ai.models.generateContent({
+        model,
+        contents: targetContents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+        config: {
+          systemInstruction,
+          ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
+          tools: combinedTools as NonNullable<Parameters<typeof ai.models.generateContent>[0]['config']>['tools'],
+          ...(hasBuiltIn ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+        },
+      });
+
+      const candidate1 = response1.candidates?.[0];
+      const meta1 = candidate1
+        ? extractGroundingMetadata(candidate1)
+        : { sources: [], searchQueries: [] };
+      let latestSources: GroundingSource[] =
+        meta1.sources.length > 0 ? meta1.sources : options?.seedSources ?? [];
+      let latestQueries: string[] =
+        meta1.searchQueries.length > 0
+          ? meta1.searchQueries
+          : options?.seedQueries ?? [];
+
+      const calls = response1.functionCalls ?? [];
+      if (calls.length > 0 && candidate1?.content) {
+        const functionResponseParts: GeminiPart[] = [];
+        for (const call of calls) {
+          if (call.name === 'render_vector_visual') {
+            const args = (call.args || {}) as {
+              title?: string;
+              aspectRatio?: string;
+              svg?: string;
+              caption?: string;
+            };
+            const cleanSvg =
+              typeof args.svg === 'string' ? sanitizeServerSvg(args.svg) : '';
+            if (cleanSvg) {
+              sendEvent('visual', {
+                id: `vis-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                title: String(args.title || 'هێڵکاری').trim(),
+                aspectRatio: String(args.aspectRatio || '16:9').trim(),
+                svg: cleanSvg,
+                caption: args.caption ? String(args.caption).trim() : undefined,
+              });
+            }
+            functionResponseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: {
+                  rendered: Boolean(cleanSvg),
+                  title: args.title || 'Visual',
+                },
+              },
+            });
+          }
+        }
+
+        const followUpContents: GeminiContent[] = [
+          ...targetContents,
+          candidate1.content as GeminiContent,
+          { role: 'user', parts: functionResponseParts },
+        ];
+
+        const stream2 = await ai.models.generateContentStream({
+          model,
+          contents: followUpContents as Parameters<
+            typeof ai.models.generateContentStream
+          >[0]['contents'],
+          config: {
+            systemInstruction,
+            ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
+            tools: combinedTools as NonNullable<
+              Parameters<typeof ai.models.generateContentStream>[0]['config']
+            >['tools'],
+            ...(hasBuiltIn ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+          },
+        });
+
+        for await (const chunk of stream2) {
+          if (clientDisconnected) break;
+          if (chunk.text) {
+            sendEvent('delta', { text: chunk.text });
+          }
+          const c2 = chunk.candidates?.[0];
+          if (c2) {
+            const m2 = extractGroundingMetadata(c2);
+            if (m2.sources.length > 0) latestSources = m2.sources;
+            if (m2.searchQueries.length > 0) latestQueries = m2.searchQueries;
+          }
+        }
+      } else if (response1.text) {
+        sendEvent('delta', { text: response1.text });
+      }
+
+      if (!clientDisconnected) {
+        sendEvent('done', {
+          sources: latestSources,
+          searchQueries: latestQueries,
+        });
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    };
+
     const streamAndEmit = async (
       model: string,
-      targetContents: typeof contents,
+      targetContents: GeminiContent[],
       options?: {
         thinking?: ThinkingLevel;
         tools?: typeof primaryTools;
@@ -863,9 +1125,21 @@ async function startServer() {
         seedQueries?: string[];
       }
     ) => {
+      if (wantsVectorVisual) {
+        await runHybridVisualFlow(model, targetContents, {
+          thinking: options?.thinking,
+          builtIn: options?.tools,
+          seedSources: options?.seedSources,
+          seedQueries: options?.seedQueries,
+        });
+        return;
+      }
+
       const stream = await ai.models.generateContentStream({
         model,
-        contents: targetContents,
+        contents: targetContents as Parameters<
+          typeof ai.models.generateContentStream
+        >[0]['contents'],
         config: {
           systemInstruction,
           ...(options?.thinking ? { thinkingConfig: { thinkingLevel: options.thinking } } : {}),
@@ -911,12 +1185,19 @@ async function startServer() {
 
     try {
       let delivered = false;
-      const preferLiteFirst = depth === 'fast';
+      const preferLiteFirst =
+        depth === 'fast' && inlineMediaParts.length === 0 && !wantsVectorVisual;
 
-      // Step 1: Try built-in Search/URL tools if allowed (uses ultra-fast 3.1-flash-lite in fast mode)
+      const isFallbackAllowed = (err: unknown) => {
+        const parsed = parseGeminiApiError(err);
+        if (parsed.status === 403) return false;
+        return parsed.isRetryable || parsed.status === 404 || parsed.status === 400;
+      };
+
+      // Step 1: Try built-in Search/URL tools (plus multimodal & vector visual tool if requested)
       if ((!primaryTools || isGroundingAllowed()) && (preferLiteFirst || isHydrogenHealthy())) {
-        const primaryModel = preferLiteFirst ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-        const primaryThink = preferLiteFirst ? ThinkingLevel.LOW : thinkingLevel;
+        const primaryModel = preferLiteFirst ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+        const primaryThink = preferLiteFirst ? undefined : thinkingLevel;
         try {
           await streamAndEmit(primaryModel, contents, {
             thinking: primaryThink,
@@ -925,10 +1206,10 @@ async function startServer() {
           delivered = true;
         } catch (err1: unknown) {
           const parsed1 = parseGeminiApiError(err1);
-          if (!parsed1.isRetryable) throw err1;
+          if (!isFallbackAllowed(err1)) throw err1;
           if (primaryTools && parsed1.isRateLimit) {
             markGroundingBlocked();
-          } else if (primaryModel === 'gemini-4-hydrogen') {
+          } else if (primaryModel === 'gemini-4-hydrogen' && parsed1.isUnavailable) {
             markHydrogenUnavailable(90_000);
           }
         }
@@ -939,7 +1220,7 @@ async function startServer() {
         return;
       }
 
-      // Step 2: Free-tier live search context + fast Gemini synthesis
+      // Step 2: Free-tier live search context + resilient multi-model cascade
       const {
         freeLive,
         freeContents,
@@ -947,19 +1228,68 @@ async function startServer() {
         queries: fbQueries,
       } = await buildFreeContents();
 
-      // In balanced/deep mode try gemini-4-hydrogen if healthy; in fast mode go straight to 3.1-flash-lite (~0.7s TTFT)
-      if (!preferLiteFirst && isHydrogenHealthy()) {
+      const fallbackCandidates: Array<{ model: string; thinking?: ThinkingLevel; delayMs?: number }> =
+        preferLiteFirst
+          ? [
+              { model: 'gemini-3.8-flash', delayMs: 0 },
+              ...(isHydrogenHealthy()
+                ? [
+                    {
+                      model: 'gemini-4-hydrogen',
+                      thinking: ThinkingLevel.LOW,
+                      delayMs: 200,
+                    },
+                  ]
+                : []),
+              { model: 'gemini-3.5-flash-lite', delayMs: 450 },
+              { model: 'gemini-3.8-flash', delayMs: 900 },
+              { model: 'gemini-4-hydrogen', thinking: ThinkingLevel.LOW, delayMs: 1200 },
+            ]
+          : [
+              ...(isHydrogenHealthy()
+                ? [
+                    {
+                      model: 'gemini-4-hydrogen',
+                      thinking:
+                        depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+                      delayMs: 0,
+                    },
+                  ]
+                : []),
+              { model: 'gemini-3.8-flash', delayMs: 0 },
+              { model: 'gemini-3.5-flash-lite', delayMs: 450 },
+              { model: 'gemini-3.8-flash', delayMs: 900 },
+              {
+                model: 'gemini-4-hydrogen',
+                thinking:
+                  depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+                delayMs: 1200,
+              },
+            ];
+
+      let lastErr: unknown = null;
+      for (const candidate of fallbackCandidates) {
+        if (clientDisconnected) break;
+        if (candidate.delayMs && candidate.delayMs > 0) {
+          await sleep(candidate.delayMs);
+        }
         try {
-          await streamAndEmit('gemini-4-hydrogen', freeContents, {
-            thinking: depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          await streamAndEmit(candidate.model, freeContents, {
+            thinking: candidate.thinking,
             seedSources: fbSources,
             seedQueries: fbQueries,
           });
           delivered = true;
-        } catch (err2: unknown) {
-          const parsed2 = parseGeminiApiError(err2);
-          if (!parsed2.isRetryable) throw err2;
-          markHydrogenUnavailable(120_000);
+          break;
+        } catch (errStep: unknown) {
+          lastErr = errStep;
+          const parsedStep = parseGeminiApiError(errStep);
+          if (candidate.model === 'gemini-4-hydrogen' && parsedStep.isUnavailable) {
+            markHydrogenUnavailable(120_000);
+          }
+          if (!isFallbackAllowed(errStep)) {
+            throw errStep;
+          }
         }
       }
 
@@ -968,46 +1298,26 @@ async function startServer() {
         return;
       }
 
-      // Step 3: Ultra-fast resilient streaming on gemini-3.1-flash-lite (with 1 fast retry on transient 503)
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          await streamAndEmit('gemini-3.1-flash-lite', freeContents, {
-            thinking:
-              depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-            seedSources: fbSources,
-            seedQueries: fbQueries,
-          });
-          delivered = true;
-          break;
-        } catch (err3: unknown) {
-          const parsed3 = parseGeminiApiError(err3);
-          if (!parsed3.isRetryable) throw err3;
-          if (attempt === 0 && parsed3.isUnavailable) {
-            await sleep(250);
-            continue;
-          }
-          // Step 4: If all AI models are temporarily saturated (429/503), still deliver real fetched Google News results
-          if (freeLive && freeLive.items.length > 0) {
-            const directList = freeLive.items
-              .slice(0, 7)
-              .map(
-                (item, idx) =>
-                  `${idx + 1}. **${item.title}** (${item.channel} · ${item.publishedAt})${item.snippet ? `\n   ${item.snippet}` : ''}`
-              )
-              .join('\n\n');
-            sendEvent('delta', {
-              text: `ئەم ئەنجامە ڕاستەوخۆیانە لە گۆگڵ نیوز و سەرچاوە کراوەکان هێنران:\n\n${directList}`,
-            });
-            sendEvent('done', {
-              sources: fbSources,
-              searchQueries: fbQueries,
-            });
-            if (!res.writableEnded) res.end();
-            return;
-          }
-          throw err3;
-        }
+      if (freeLive && freeLive.items.length > 0) {
+        const directList = freeLive.items
+          .slice(0, 7)
+          .map(
+            (item, idx) =>
+              `${idx + 1}. **${item.title}** (${item.channel} · ${item.publishedAt})${item.snippet ? `\n   ${item.snippet}` : ''}`
+          )
+          .join('\n\n');
+        sendEvent('delta', {
+          text: `ئەم ئەنجامە ڕاستەوخۆیانە لە گۆگڵ نیوز و سەرچاوە کراوەکان هێنران:\n\n${directList}`,
+        });
+        sendEvent('done', {
+          sources: fbSources,
+          searchQueries: fbQueries,
+        });
+        if (!res.writableEnded) res.end();
+        return;
       }
+
+      throw lastErr || new Error('نەتوانرا وەڵام لە مۆدێلەکان وەربگیرێت.');
     } catch (err: unknown) {
       const parsed = parseGeminiApiError(err);
       sendEvent('error', {
@@ -1018,6 +1328,255 @@ async function startServer() {
         isUnavailable: parsed.isUnavailable,
       });
       if (!res.writableEnded) res.end();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1b. Image Generation & Editing (/api/generate-image)
+  // ---------------------------------------------------------------------------
+  const ALLOWED_IMAGE_MIME_SET = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+  ]);
+
+  app.post('/api/generate-image', async (req: Request, res: Response) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error:
+          'کلیلی GEMINI_API_KEY لە بەشی Secrets دانەنراوە. تکایە لە Settings > Secrets زیادی بکە.',
+      });
+      return;
+    }
+
+    const { prompt = '', image } = req.body as {
+      prompt?: string;
+      image?: { name?: string; mimeType?: string; data?: string };
+    };
+
+    const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+    const rawMime =
+      typeof image?.mimeType === 'string' ? image.mimeType.toLowerCase().trim() : '';
+    const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const hasValidImage =
+      Boolean(image?.data) &&
+      typeof image?.data === 'string' &&
+      image.data.length > 0 &&
+      image.data.length <= 21_000_000 &&
+      ALLOWED_IMAGE_MIME_SET.has(normalizedMime);
+
+    if (!trimmedPrompt && !hasValidImage) {
+      res.status(400).json({
+        error: 'تکایە وەسفی وێنەکە بنووسە یان وێنەیەک هاوپێچ بکە بۆ دەستکاریکردن.',
+      });
+      return;
+    }
+
+    const effectivePrompt =
+      trimmedPrompt ||
+      'ئەم وێنەیە بە جوانی و وردەکاریی زیاتر ڕێک بخەرەوە و باشتر بکە.';
+
+    const parts: Array<
+      | { text: string }
+      | { inlineData: { data: string; mimeType: string } }
+    > = [];
+
+    if (hasValidImage && image?.data) {
+      parts.push({
+        inlineData: {
+          data: image.data,
+          mimeType: normalizedMime,
+        },
+      });
+    }
+    parts.push({ text: effectivePrompt });
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-nano-banana-2.1',
+        contents: { parts },
+        config: {
+          responseModalities: ['TEXT', 'IMAGE'],
+        },
+      });
+
+      const generatedImages: Array<{ url: string; mimeType: string }> = [];
+      const textChunks: string[] = [];
+
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if ((part as { thought?: boolean }).thought) continue;
+        if (part.inlineData?.data) {
+          const mime = part.inlineData.mimeType || 'image/png';
+          generatedImages.push({
+            url: `data:${mime};base64,${part.inlineData.data}`,
+            mimeType: mime,
+          });
+        } else if (part.text) {
+          textChunks.push(part.text);
+        }
+      }
+
+      if (generatedImages.length === 0) {
+        res.status(502).json({
+          error:
+            textChunks.join('\n').trim() ||
+            'مۆدێلەکە هیچ وێنەیەکی نەگەڕاندەوە. تکایە وەسفەکە ڕوونتر بکەرەوە یان دووبارە هەوڵبدەرەوە.',
+        });
+        return;
+      }
+
+      res.json({
+        imageUrl: generatedImages[0].url,
+        mimeType: generatedImages[0].mimeType,
+        images: generatedImages,
+        text: textChunks.join('\n').trim(),
+      });
+    } catch (err: unknown) {
+      const parsed = parseGeminiApiError(err);
+      const lowerDetail = `${parsed.detail || ''} ${parsed.message}`.toLowerCase();
+      const isNotFound =
+        parsed.status === 404 ||
+        lowerDetail.includes('not_found') ||
+        lowerDetail.includes('not found') ||
+        lowerDetail.includes('is not supported');
+
+      const friendlyMessage = isNotFound
+        ? 'مۆدێلی دروستکردنی وێنە (gemini-nano-banana-2.1) لەسەر ئەم کلیلەی API بەردەست نییە یان لەم هەژمارە خۆڕاییەدا کارا نییە.'
+        : parsed.message;
+
+      res.status(parsed.status).json({
+        error: friendlyMessage,
+        detail: parsed.detail,
+        isRateLimit: parsed.isRateLimit,
+        isUnavailable: parsed.isUnavailable,
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1c. Multimodal Image & PDF Analysis (/api/ask-file)
+  // ---------------------------------------------------------------------------
+  const ALLOWED_ASK_FILE_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'application/pdf',
+  ]);
+
+  app.post('/api/ask-file', async (req: Request, res: Response) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error:
+          'کلیلی GEMINI_API_KEY لە بەشی Secrets دانەنراوە. تکایە لە Settings > Secrets زیادی بکە.',
+      });
+      return;
+    }
+
+    const {
+      question = '',
+      language = 'ckb',
+      file,
+    } = req.body as {
+      question?: string;
+      language?: LanguageFocus;
+      file?: { name?: string; mimeType?: string; data?: string };
+    };
+
+    const rawMime =
+      typeof file?.mimeType === 'string' ? file.mimeType.toLowerCase().trim() : '';
+    const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+
+    if (!file?.data || typeof file.data !== 'string' || !ALLOWED_ASK_FILE_MIMES.has(normalizedMime)) {
+      res.status(400).json({
+        error: 'فایلەکە نادروستە. تەنها وێنەی PNG، JPG، WEBP یان فایلی PDF پشتگیری دەکرێت.',
+      });
+      return;
+    }
+
+    if (file.data.length > 21_000_000) {
+      res.status(400).json({
+        error: 'قەبارەی فایلەکە زۆر گەورەیە. زۆرترین قەبارەی ڕێگەپێدراو 15MBـە.',
+      });
+      return;
+    }
+
+    const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
+    const effectiveQuestion =
+      trimmedQuestion ||
+      'ئەم فایلە بە وردی بخوێنەرەوە و بە کوردیی سۆرانییەکی سادە و ڕوون ناوەڕۆکەکەی و خاڵە گرنگەکانی ڕوون بکەرەوە.';
+
+    const fileSystemInstruction = [
+      `You are Saad (سەعد), a clear, accurate multimodal file and document assistant. Today's date is ${getTodayLabel()}.`,
+      trimmedQuestion
+        ? getLanguageInstruction(language)
+        : 'Always respond in simple, clear, natural Central Kurdish (Sorani / کوردیی سۆرانی).',
+      'Read the attached image or PDF carefully. Separate verified facts directly visible in the file from outside analysis, and flag any blurry or unreadable parts honestly.',
+    ].join('\n\n');
+
+    const requestContents = {
+      parts: [
+        {
+          inlineData: {
+            data: file.data,
+            mimeType: normalizedMime,
+          },
+        },
+        { text: effectiveQuestion },
+      ],
+    };
+
+    try {
+      let response;
+      let modelUsed = 'gemini-3.8-flash';
+      try {
+        response = await ai.models.generateContent({
+          model: 'gemini-3.8-flash',
+          contents: requestContents,
+          config: { systemInstruction: fileSystemInstruction },
+        });
+      } catch (primaryErr: unknown) {
+        const parsedPrimary = parseGeminiApiError(primaryErr);
+        const lowerPrimary = `${parsedPrimary.detail || ''} ${parsedPrimary.message}`.toLowerCase();
+        const shouldFallbackModel =
+          parsedPrimary.status === 404 ||
+          lowerPrimary.includes('not_found') ||
+          lowerPrimary.includes('not found') ||
+          lowerPrimary.includes('is not supported') ||
+          parsedPrimary.isUnavailable;
+
+        if (!shouldFallbackModel) {
+          throw primaryErr;
+        }
+        modelUsed = 'gemini-4-hydrogen';
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: requestContents,
+          config: { systemInstruction: fileSystemInstruction },
+        });
+      }
+
+      const answerText = (response.text ?? '').trim();
+      if (!answerText) {
+        res.status(502).json({
+          error: 'نەتوانرا وەڵام لە فایلەکە وەربگیرێت. تکایە دووبارە هەوڵبدەرەوە.',
+        });
+        return;
+      }
+
+      res.json({
+        text: answerText,
+        modelUsed,
+      });
+    } catch (err: unknown) {
+      const parsed = parseGeminiApiError(err);
+      res.status(parsed.status).json({
+        error: parsed.message,
+        detail: parsed.detail,
+        isRateLimit: parsed.isRateLimit,
+        isUnavailable: parsed.isUnavailable,
+      });
     }
   });
 
@@ -1159,49 +1718,51 @@ Include up to 5 distinct items from the live feed.`;
         }
 
         if (!response) {
-          for (let attempt = 0; attempt < 2; attempt++) {
+          const pulseFallbacks = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+          let lastPulseErr: unknown = null;
+          for (let i = 0; i < pulseFallbacks.length; i++) {
             try {
+              if (i > 0) await sleep(350 * i);
               response = await ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
+                model: pulseFallbacks[i],
                 contents: freePrompt,
               });
               break;
             } catch (err3: unknown) {
+              lastPulseErr = err3;
               const parsed3 = parseGeminiApiError(err3);
-              if (!parsed3.isRetryable) throw err3;
-              if (attempt === 0 && parsed3.isUnavailable) {
-                await sleep(300);
-                continue;
-              }
-              if (freePulseData.items.length > 0) {
-                const directPayload = {
-                  updatedAt: new Date().toISOString(),
-                  overview:
-                    'زانیارییە ڕاستەوخۆکانی گۆگڵ نیوز و تۆڕەکان ڕاستەوخۆ نیشان دەدرێن.',
-                  items: freePulseData.items.slice(0, 6).map((item, idx) => ({
-                    id: `pulse-live-${Date.now()}-${idx}`,
-                    headline: item.title,
-                    summary: item.snippet || item.url,
-                    channel: item.channel,
-                    impact:
-                      category === 'breaking'
-                        ? ('breaking' as const)
-                        : ('trending' as const),
-                    timeframe: item.publishedAt || 'ئێستا',
-                    suggestedFollowUp: `وردەکاری زیاتر دەربارەی "${item.title}"`,
-                  })),
-                  sources: freePulseData.sources,
-                  searchQueries: freePulseData.searchQueries,
-                };
-                pulseCache.set(cacheKey, {
-                  expiresAt: Date.now() + PULSE_CACHE_TTL_MS,
-                  data: directPayload,
-                });
-                res.json(directPayload);
-                return;
-              }
-              throw err3;
+              if (!parsed3.isRetryable && parsed3.status !== 404) throw err3;
             }
+          }
+          if (!response) {
+            if (freePulseData.items.length > 0) {
+              const directPayload = {
+                updatedAt: new Date().toISOString(),
+                overview:
+                  'زانیارییە ڕاستەوخۆکانی گۆگڵ نیوز و تۆڕەکان ڕاستەوخۆ نیشان دەدرێن.',
+                items: freePulseData.items.slice(0, 6).map((item, idx) => ({
+                  id: `pulse-live-${Date.now()}-${idx}`,
+                  headline: item.title,
+                  summary: item.snippet || item.url,
+                  channel: item.channel,
+                  impact:
+                    category === 'breaking'
+                      ? ('breaking' as const)
+                      : ('trending' as const),
+                  timeframe: item.publishedAt || 'ئێستا',
+                  suggestedFollowUp: `وردەکاری زیاتر دەربارەی "${item.title}"`,
+                })),
+                sources: freePulseData.sources,
+                searchQueries: freePulseData.searchQueries,
+              };
+              pulseCache.set(cacheKey, {
+                expiresAt: Date.now() + PULSE_CACHE_TTL_MS,
+                data: directPayload,
+              });
+              res.json(directPayload);
+              return;
+            }
+            if (lastPulseErr) throw lastPulseErr;
           }
         }
       }
@@ -1381,19 +1942,23 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
         }
 
         if (!response) {
-          for (let attempt = 0; attempt < 2; attempt++) {
+          const assistFallbacks = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+          let lastAssistErr: unknown = null;
+          for (let i = 0; i < assistFallbacks.length; i++) {
             try {
+              if (i > 0) await sleep(350 * i);
               response = await ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
+                model: assistFallbacks[i],
                 contents: enrichedPrompt,
               });
               break;
             } catch (err3: unknown) {
+              lastAssistErr = err3;
               const parsed3 = parseGeminiApiError(err3);
-              if (!parsed3.isRetryable || attempt === 1) throw err3;
-              await sleep(300);
+              if (!parsed3.isRetryable && parsed3.status !== 404) throw err3;
             }
           }
+          if (!response && lastAssistErr) throw lastAssistErr;
         }
       }
 
@@ -1637,9 +2202,17 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
   });
 
   wss.on('connection', (clientWs: WebSocket) => {
-    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    type LiveSession = Awaited<ReturnType<typeof liveAi.live.connect>>;
+    let session: LiveSession | null = null;
     let isConnecting = false;
+    let isRotating = false;
     let closed = false;
+    let resumptionHandle: string | undefined = undefined;
+    let lastSetup: {
+      voiceName: string;
+      mode: ResponseMode;
+      language: LanguageFocus;
+    } | null = null;
 
     const sendJson = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -1647,8 +2220,19 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
       }
     };
 
+    const pingInterval = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {
+          // ignore ping errors
+        }
+      }
+    }, 20_000);
+
     const cleanupSession = () => {
       closed = true;
+      clearInterval(pingInterval);
       if (session) {
         try {
           session.close();
@@ -1659,11 +2243,182 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
       }
     };
 
+    const connectUpstream = async (
+      setup: { voiceName: string; mode: ResponseMode; language: LanguageFocus },
+      handle?: string
+    ): Promise<LiveSession> => {
+      const liveSession = await liveAi.live.connect({
+        model: 'gemini-4-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: setup.voiceName },
+            },
+          },
+          systemInstruction: buildLiveSystemInstruction(setup.language),
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          contextWindowCompression: {
+            slidingWindow: {},
+          },
+          sessionResumption: handle ? { handle } : {},
+          ...(setup.mode === 'thoughtful'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+            : {}),
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            if (closed) return;
+
+            if (
+              message.sessionResumptionUpdate?.resumable !== false &&
+              message.sessionResumptionUpdate?.newHandle
+            ) {
+              resumptionHandle = message.sessionResumptionUpdate.newHandle;
+            }
+
+            if (message.goAway && session === liveSession && !isRotating) {
+              void rotateSession();
+            }
+
+            const sc = message.serverContent;
+            if (!sc) return;
+
+            if (sc.interrupted) {
+              sendJson({ type: 'interrupted' });
+            }
+
+            if (sc.inputTranscription?.text) {
+              sendJson({
+                type: 'inputTranscript',
+                text: sc.inputTranscription.text,
+              });
+            }
+
+            if (sc.outputTranscription?.text) {
+              sendJson({
+                type: 'outputTranscript',
+                text: sc.outputTranscription.text,
+              });
+            }
+
+            for (const part of sc.modelTurn?.parts ?? []) {
+              if (
+                part.inlineData?.data &&
+                part.inlineData.mimeType?.startsWith('audio/pcm')
+              ) {
+                sendJson({
+                  type: 'audio',
+                  data: part.inlineData.data,
+                });
+              }
+            }
+
+            if (sc.interactionStatus) {
+              sendJson({
+                type: 'interactionStatus',
+                status: sc.interactionStatus,
+              });
+            }
+
+            if (sc.turnComplete) {
+              sendJson({ type: 'turnComplete' });
+            }
+          },
+          onerror: (err: unknown) => {
+            if (closed || isRotating || session !== liveSession) return;
+            if (lastSetup) {
+              void rotateSession();
+              return;
+            }
+            const errMsg =
+              err instanceof Error
+                ? err.message
+                : 'هەڵەیەک لە پەیوەندی ڕاستەوخۆدا ڕوویدا.';
+            sendJson({ type: 'error', message: errMsg });
+          },
+          onclose: () => {
+            if (closed || isRotating || session !== liveSession) return;
+            if (lastSetup && clientWs.readyState === WebSocket.OPEN) {
+              void rotateSession();
+            } else if (!closed) {
+              sendJson({ type: 'closed' });
+            }
+          },
+        },
+      });
+      return liveSession;
+    };
+
+    const rotateSession = async () => {
+      if (
+        closed ||
+        isRotating ||
+        isConnecting ||
+        !lastSetup ||
+        clientWs.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+
+      isRotating = true;
+      sendJson({ type: 'reconnecting' });
+      const prevSession = session;
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (closed || clientWs.readyState !== WebSocket.OPEN) {
+          isRotating = false;
+          return;
+        }
+        if (attempt > 0) {
+          await sleep(Math.min(500 * attempt, 2500));
+        }
+        try {
+          const nextSession = await connectUpstream(lastSetup, resumptionHandle);
+          if (closed || clientWs.readyState !== WebSocket.OPEN) {
+            nextSession.close();
+            isRotating = false;
+            return;
+          }
+          session = nextSession;
+          if (prevSession && prevSession !== nextSession) {
+            try {
+              prevSession.close();
+            } catch {
+              // ignore close error on old session
+            }
+          }
+          isRotating = false;
+          sendJson({ type: 'ready' });
+          return;
+        } catch {
+          // If the old resumption token expired or failed, clear it and start a fresh session cleanly
+          resumptionHandle = undefined;
+        }
+      }
+
+      isRotating = false;
+      if (!closed && clientWs.readyState === WebSocket.OPEN) {
+        sendJson({
+          type: 'error',
+          message:
+            'پەیوەندی دەنگی نەیتوانی نوێ ببێتەوە. تکایە دووبارە پەنجە بە مایکرۆفۆن دابگرە.',
+        });
+        sendJson({ type: 'closed' });
+      }
+    };
+
     clientWs.on('message', async (raw) => {
       let msg: ClientMessage;
       try {
         msg = JSON.parse(raw.toString()) as ClientMessage;
       } catch {
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        sendJson({ type: 'pong' });
         return;
       }
 
@@ -1692,84 +2447,24 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
             ? msg.language
             : 'auto';
 
+        lastSetup = { voiceName, mode, language };
+
         try {
-          const liveSession = await liveAi.live.connect({
-            model: 'gemini-4-live',
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
-                },
-              },
-              systemInstruction: buildLiveSystemInstruction(language),
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              ...(mode === 'thoughtful'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
-                : {}),
-            },
-            callbacks: {
-              onmessage: (message: LiveServerMessage) => {
-                if (closed) return;
-                const sc = message.serverContent;
-                if (!sc) return;
+          let liveSession: LiveSession | null = null;
+          let connectErr: unknown = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              if (attempt > 0) await sleep(400 * attempt);
+              liveSession = await connectUpstream(lastSetup);
+              break;
+            } catch (err) {
+              connectErr = err;
+            }
+          }
 
-                if (sc.interrupted) {
-                  sendJson({ type: 'interrupted' });
-                }
-
-                if (sc.inputTranscription?.text) {
-                  sendJson({
-                    type: 'inputTranscript',
-                    text: sc.inputTranscription.text,
-                  });
-                }
-
-                if (sc.outputTranscription?.text) {
-                  sendJson({
-                    type: 'outputTranscript',
-                    text: sc.outputTranscription.text,
-                  });
-                }
-
-                for (const part of sc.modelTurn?.parts ?? []) {
-                  if (
-                    part.inlineData?.data &&
-                    part.inlineData.mimeType?.startsWith('audio/pcm')
-                  ) {
-                    sendJson({
-                      type: 'audio',
-                      data: part.inlineData.data,
-                    });
-                  }
-                }
-
-                if (sc.interactionStatus) {
-                  sendJson({
-                    type: 'interactionStatus',
-                    status: sc.interactionStatus,
-                  });
-                }
-
-                if (sc.turnComplete) {
-                  sendJson({ type: 'turnComplete' });
-                }
-              },
-              onerror: (err: unknown) => {
-                const errMsg =
-                  err instanceof Error
-                    ? err.message
-                    : 'هەڵەیەک لە پەیوەندی ڕاستەوخۆدا ڕوویدا.';
-                sendJson({ type: 'error', message: errMsg });
-              },
-              onclose: () => {
-                if (!closed) {
-                  sendJson({ type: 'closed' });
-                }
-              },
-            },
-          });
+          if (!liveSession) {
+            throw connectErr || new Error('Live connection failed');
+          }
 
           if (closed) {
             liveSession.close();
@@ -1791,7 +2486,7 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
         return;
       }
 
-      if (!session) return;
+      if (!session || isRotating) return;
 
       if (msg.type === 'audio' && msg.data) {
         try {
@@ -1802,7 +2497,7 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
             },
           });
         } catch {
-          // ignore if closing
+          // ignore if closing/rotating
         }
       } else if (msg.type === 'audioEnd') {
         try {
@@ -1833,8 +2528,17 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
   });
 
   const port = Number(process.env.PORT) || 3000;
+  let viteServer: {
+    middlewares: express.RequestHandler;
+    transformRequest: (url: string) => Promise<{ code?: string } | null>;
+  } | null = null;
   let viteMiddleware: express.RequestHandler | null = null;
   let viteInitError: Error | null = null;
+
+  const isHmrDisabled =
+    process.env.DISABLE_HMR === 'true' ||
+    Boolean(process.env.K_SERVICE) ||
+    Boolean(process.env.APP_URL?.includes('.run.app'));
 
   const viteReadyPromise =
     process.env.NODE_ENV !== 'production'
@@ -1843,12 +2547,14 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
             createViteServer({
               server: {
                 middlewareMode: true,
-                hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+                hmr: isHmrDisabled ? false : { server: httpServer },
+                ...(isHmrDisabled ? { ws: false } : {}),
               },
               appType: 'spa',
             })
           )
           .then((vite) => {
+            viteServer = vite;
             viteMiddleware = vite.middlewares;
           })
           .catch((err: unknown) => {
@@ -1865,6 +2571,23 @@ ${userPrompt && action !== 'draft_reply' ? `\nUser request: ${userPrompt}` : ''}
       if (viteInitError) {
         res.status(500).send('Vite dev middleware failed to initialize.');
         return;
+      }
+      if (isHmrDisabled && viteServer && req.path === '/@vite/client') {
+        try {
+          const transformed = await viteServer.transformRequest('/@vite/client');
+          if (transformed?.code) {
+            const safeClientCode = transformed.code.replace(
+              /transport\.connect\s*\(\s*createHMRHandler\s*\(\s*handleMessage\s*\)\s*\)\s*;?/,
+              '/* Vite HMR WebSocket disabled */'
+            );
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.send(safeClientCode);
+            return;
+          }
+        } catch (clientErr) {
+          console.warn('Failed to patch /@vite/client:', clientErr);
+        }
       }
       if (viteMiddleware) {
         viteMiddleware(req, res, next);
